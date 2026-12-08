@@ -1,0 +1,6 @@
+# PyTorch : installer à part (voir README), version CUDA 12.8 pour RTX 50xx
+numpy
+pillow
+opencv-python
+onnx
+onnxruntime

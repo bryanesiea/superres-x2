@@ -1,0 +1,11 @@
+data/
+DIV2K*/
+*.zip
+.venv/
+__pycache__/
+*.pyc
+src/runs/*/last.pt
+src/runs/debug/
+*.engine
+preview_*.png
+demo_capture_*.png
