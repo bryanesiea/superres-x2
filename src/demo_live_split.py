@@ -115,6 +115,8 @@ def main():
     ap.add_argument("--left", default="nearest", choices=["nearest", "bicubic"],
                     help="agrandissement de l'image LR affichée à gauche")
     ap.add_argument("--scale", type=int, default=2)
+    ap.add_argument("--view", type=int, default=512,
+                    help="taille d'affichage de chaque moitié (px), texte net")
     args = ap.parse_args()
 
     weights = Path(args.weights)
@@ -127,7 +129,7 @@ def main():
     left_interp = cv2.INTER_NEAREST if args.left == "nearest" else cv2.INTER_CUBIC
     fps_ema, infer_ema, n_shot = 0.0, 0.0, 0
     win = "SR x2 | gauche: entree LR | droite: sortie SR"
-    cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+    cv2.namedWindow(win, cv2.WINDOW_AUTOSIZE)
     t_prev = time.perf_counter()
 
     while True:
@@ -144,8 +146,12 @@ def main():
         infer_ms = 1000.0 * (time.perf_counter() - t0)
         sr = cv2.cvtColor(sr_rgb, cv2.COLOR_RGB2BGR)
 
+        # agrandissement d'affichage (entier, plus proche voisin) AVANT le texte
+        view = max(out_size, args.view - args.view % out_size)
         left = cv2.resize(lr, (out_size, out_size), interpolation=left_interp)
-        canvas = np.hstack([left, sr])
+        left = cv2.resize(left, (view, view), interpolation=cv2.INTER_NEAREST)
+        right = cv2.resize(sr, (view, view), interpolation=cv2.INTER_NEAREST)
+        canvas = np.hstack([left, right])
 
         now = time.perf_counter()
         fps = 1.0 / max(now - t_prev, 1e-6)
@@ -154,9 +160,9 @@ def main():
         infer_ema = infer_ms if infer_ema == 0 else 0.9 * infer_ema + 0.1 * infer_ms
 
         put_label(canvas, f"Entree LR {args.size}x{args.size}", (10, 25))
-        put_label(canvas, f"Sortie SR {out_size}x{out_size}", (out_size + 10, 25))
+        put_label(canvas, f"Sortie SR {out_size}x{out_size}", (view + 10, 25))
         put_label(canvas, f"FPS {fps_ema:5.1f} | inference {infer_ema:5.1f} ms",
-                  (10, out_size - 12))
+                  (10, view - 12))
         cv2.imshow(win, canvas)
 
         key = cv2.waitKey(1) & 0xFF
