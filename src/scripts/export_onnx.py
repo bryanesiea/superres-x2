@@ -50,8 +50,12 @@ def main():
     dummy = torch.rand(1, 3, args.size, args.size)
 
     dyn = None if args.static else {"lr": {2: "h", 3: "w"}, "sr": {2: "H", 3: "W"}}
-    torch.onnx.export(model, dummy, str(out), input_names=["lr"], output_names=["sr"],
-                      opset_version=args.opset, dynamic_axes=dyn, do_constant_folding=True)
+    kw = dict(input_names=["lr"], output_names=["sr"], opset_version=args.opset,
+              dynamic_axes=dyn, do_constant_folding=True)
+    try:  # PyTorch récent : forcer l'exportateur classique (TorchScript)
+        torch.onnx.export(model, dummy, str(out), dynamo=False, **kw)
+    except TypeError:  # PyTorch ancien (ex. Jetson) : pas d'argument dynamo
+        torch.onnx.export(model, dummy, str(out), **kw)
     print(f"ONNX exporté -> {out} ({out.stat().st_size / 1024:.1f} Ko)")
 
     try:
