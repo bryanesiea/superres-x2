@@ -1,0 +1,21 @@
+{
+  "data": "data/div2k",
+  "exp_name": "fsrcnn_x2",
+  "runs_dir": "C:\\Users\\itsbr\\Desktop\\superres-x2\\src\\runs",
+  "model": "fsrcnn",
+  "no_residual": false,
+  "scale": 2,
+  "epochs": 60,
+  "batch_size": 4,
+  "patches_per_image": 8,
+  "patch_size": 256,
+  "lr": 0.001,
+  "loss": "l1",
+  "workers": 4,
+  "limit_train": 0,
+  "limit_val": 0,
+  "no_augment": false,
+  "device": "auto",
+  "seed": 42,
+  "residual": true
+}

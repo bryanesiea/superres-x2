@@ -46,7 +46,14 @@ def open_source(args):
         print("GStreamer indisponible -> repli sur cv2.VideoCapture(0)")
         return cv2.VideoCapture(0)
     if args.source.isdigit():
-        return cv2.VideoCapture(int(args.source))
+        cap = cv2.VideoCapture(int(args.source))
+        # sinon OpenCV lit souvent en 640x480 par défaut
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.cam_w)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.cam_h)
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        print(f"Webcam {args.source} : {w}x{h}")
+        return cap
     return cv2.VideoCapture(args.source)
 
 
@@ -56,7 +63,8 @@ class TorchRunner:
         from utils import load_model
         self.torch = torch
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.model, _ = load_model(weights, self.device)
+        self.model, ckpt = load_model(weights, self.device)
+        self.scale = int(ckpt["scale"])
         self.half = fp16 and self.device.type == "cuda"
         if self.half:
             self.model.half()
@@ -83,6 +91,8 @@ class OnnxRunner:
                 provs.append(p)
         self.sess = ort.InferenceSession(str(weights), providers=provs)
         print(f"Backend ONNX Runtime : {self.sess.get_providers()}")
+        probe = self.sess.run(None, {"lr": np.zeros((1, 3, 16, 16), np.float32)})[0]
+        self.scale = probe.shape[2] // 16  # facteur d'échelle détecté
 
     def __call__(self, rgb):
         x = (rgb.astype(np.float32) / 255.0).transpose(2, 0, 1)[None]
@@ -90,9 +100,9 @@ class OnnxRunner:
         return (np.clip(y, 0, 1) * 255.0 + 0.5).astype(np.uint8).transpose(1, 2, 0)
 
 
-def center_square(frame):
+def center_square(frame, zoom=1.0):
     h, w = frame.shape[:2]
-    s = min(h, w)
+    s = max(16, int(min(h, w) / max(zoom, 1.0)))
     y, x = (h - s) // 2, (w - s) // 2
     return frame[y:y + s, x:x + s]
 
@@ -105,7 +115,8 @@ def put_label(img, text, org, scale=0.6):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--weights", required=True, help=".pt (PyTorch) ou .onnx")
-    ap.add_argument("--size", type=int, default=256, help="taille LR d'inférence (sortie = 2x)")
+    ap.add_argument("--size", type=int, default=256,
+                    help="taille LR d'inférence (sortie = size x facteur du modèle)")
     ap.add_argument("--source", default="gst", help="gst (CSI), index webcam (0) ou chemin vidéo")
     ap.add_argument("--cam_w", type=int, default=1280)
     ap.add_argument("--cam_h", type=int, default=720)
@@ -114,7 +125,8 @@ def main():
     ap.add_argument("--fp16", action="store_true")
     ap.add_argument("--left", default="nearest", choices=["nearest", "bicubic"],
                     help="agrandissement de l'image LR affichée à gauche")
-    ap.add_argument("--scale", type=int, default=2)
+    ap.add_argument("--zoom", type=float, default=1.0,
+                    help="zoom numérique au centre de l'image (ex. 2 = zone 2x plus petite)")
     ap.add_argument("--view", type=int, default=512,
                     help="taille d'affichage de chaque moitié (px), texte net")
     args = ap.parse_args()
@@ -125,10 +137,11 @@ def main():
     if not cap.isOpened():
         raise SystemExit("Impossible d'ouvrir la source vidéo")
 
-    out_size = args.size * args.scale
+    scale = runner.scale
+    out_size = args.size * scale
     left_interp = cv2.INTER_NEAREST if args.left == "nearest" else cv2.INTER_CUBIC
     fps_ema, infer_ema, n_shot = 0.0, 0.0, 0
-    win = "SR x2 | gauche: entree LR | droite: sortie SR"
+    win = f"SR x{scale} | gauche: entree LR | droite: sortie SR"
     cv2.namedWindow(win, cv2.WINDOW_AUTOSIZE)
     t_prev = time.perf_counter()
 
@@ -137,7 +150,7 @@ def main():
         if not ok:
             print("Fin du flux")
             break
-        sq = center_square(frame)
+        sq = center_square(frame, args.zoom)
         hr_view = cv2.resize(sq, (out_size, out_size), interpolation=cv2.INTER_AREA)
         lr = cv2.resize(hr_view, (args.size, args.size), interpolation=cv2.INTER_AREA)
 
@@ -160,7 +173,7 @@ def main():
         infer_ema = infer_ms if infer_ema == 0 else 0.9 * infer_ema + 0.1 * infer_ms
 
         put_label(canvas, f"Entree LR {args.size}x{args.size}", (10, 25))
-        put_label(canvas, f"Sortie SR {out_size}x{out_size}", (view + 10, 25))
+        put_label(canvas, f"Sortie SR x{scale} {out_size}x{out_size}", (view + 10, 25))
         put_label(canvas, f"FPS {fps_ema:5.1f} | inference {infer_ema:5.1f} ms",
                   (10, view - 12))
         cv2.imshow(win, canvas)

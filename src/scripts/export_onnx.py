@@ -103,7 +103,8 @@ def main():
             except Exception as e:  # provider présent mais mal configuré
                 print(f"{prov} indisponible : {e}")
 
-    print(f"\nTemps par image LR {args.size}x{args.size} -> SR {2 * args.size}x{2 * args.size} :")
+    o = args.size * ckpt["scale"]
+    print(f"\nTemps par image LR {args.size}x{args.size} -> SR {o}x{o} (x{ckpt['scale']}) :")
     for k, v in results.items():
         if k.endswith("_ms"):
             print(f"  {k:28s} {v:8.2f} ms  ({1000.0 / v:6.1f} FPS)")
