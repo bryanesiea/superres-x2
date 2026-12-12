@@ -52,7 +52,11 @@ qu'en ×2 (16 fois moins de pixels en entrée), mais la démo est visuellement p
 recadrée au carré, réduite à [size]×[size] (entrée LR), puis passée au modèle. À gauche : l'entrée
 LR agrandie au plus proche voisin, à droite : la sortie SR ×2, avec les FPS et le temps d'inférence
 en surimpression. FPS mesurés sur Jetson : [XX]. La démo a d'abord été validée sur PC
-(vidéo et téléphone en webcam).
+(téléphone en webcam) : environ 2 ms d'inférence pour une entrée de 256×256, limitée par la caméra
+à 60 FPS. Un mode « rideau » (`--wipe`) montre la même zone avec l'entrée LR à gauche de la
+ligne et la sortie SR à droite : la pixelisation du texte disparaît du côté SR.
+
+![Démo en mode rideau : LR à gauche, SR ×2 à droite](src/runs/espcn_x2/demo_rideau.png)
 
 **Leçons précision / vitesse.**
 1. **Un modèle minuscule suffit pour un vrai gain.** Avec 26 800 paramètres, ESPCN gagne +1,6 dB
