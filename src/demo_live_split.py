@@ -17,7 +17,10 @@ Exemples :
     python src/demo_live_split.py --weights src/runs/espcn_x2/best.pt --source 0
     python src/demo_live_split.py --weights src/runs/espcn_x2/best.pt --source video.mp4
 
-Touches : q / Échap = quitter, s = capture d'écran.
+Mode rideau plein écran (une seule grande image, ligne de séparation au milieu) :
+    python src/demo_live_split.py --weights src/runs/espcn_x2/best.pt --source 0 --size 512 --wipe --fullscreen
+
+Touches : q / Échap = quitter, s = capture d'écran, a / d = déplacer la ligne (mode rideau).
 """
 import argparse
 import time
@@ -129,6 +132,10 @@ def main():
                     help="zoom numérique au centre de l'image (ex. 2 = zone 2x plus petite)")
     ap.add_argument("--view", type=int, default=512,
                     help="taille d'affichage de chaque moitié (px), texte net")
+    ap.add_argument("--wipe", action="store_true",
+                    help="mode rideau : une seule image, LR à gauche de la ligne, SR à droite "
+                         "(touches a / d pour déplacer la ligne)")
+    ap.add_argument("--fullscreen", action="store_true", help="plein écran")
     args = ap.parse_args()
 
     weights = Path(args.weights)
@@ -142,7 +149,12 @@ def main():
     left_interp = cv2.INTER_NEAREST if args.left == "nearest" else cv2.INTER_CUBIC
     fps_ema, infer_ema, n_shot = 0.0, 0.0, 0
     win = f"SR x{scale} | gauche: entree LR | droite: sortie SR"
-    cv2.namedWindow(win, cv2.WINDOW_AUTOSIZE)
+    split = 0.5  # position de la ligne en mode rideau
+    if args.fullscreen:
+        cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+        cv2.setWindowProperty(win, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+    else:
+        cv2.namedWindow(win, cv2.WINDOW_AUTOSIZE)
     t_prev = time.perf_counter()
 
     while True:
@@ -164,7 +176,16 @@ def main():
         left = cv2.resize(lr, (out_size, out_size), interpolation=left_interp)
         left = cv2.resize(left, (view, view), interpolation=cv2.INTER_NEAREST)
         right = cv2.resize(sr, (view, view), interpolation=cv2.INTER_NEAREST)
-        canvas = np.hstack([left, right])
+        if args.wipe:
+            # une seule image : LR à gauche de la ligne, SR à droite
+            x = int(view * split)
+            canvas = right.copy()
+            canvas[:, :x] = left[:, :x]
+            cv2.line(canvas, (x, 0), (x, view - 1), (255, 255, 255), 2)
+            lr_lab, sr_lab = (10, 25), (min(x + 10, view - 220), 25)
+        else:
+            canvas = np.hstack([left, right])
+            lr_lab, sr_lab = (10, 25), (view + 10, 25)
 
         now = time.perf_counter()
         fps = 1.0 / max(now - t_prev, 1e-6)
@@ -172,8 +193,8 @@ def main():
         fps_ema = fps if fps_ema == 0 else 0.9 * fps_ema + 0.1 * fps
         infer_ema = infer_ms if infer_ema == 0 else 0.9 * infer_ema + 0.1 * infer_ms
 
-        put_label(canvas, f"Entree LR {args.size}x{args.size}", (10, 25))
-        put_label(canvas, f"Sortie SR x{scale} {out_size}x{out_size}", (view + 10, 25))
+        put_label(canvas, f"Entree LR {args.size}x{args.size}", lr_lab)
+        put_label(canvas, f"Sortie SR x{scale} {out_size}x{out_size}", sr_lab)
         put_label(canvas, f"FPS {fps_ema:5.1f} | inference {infer_ema:5.1f} ms",
                   (10, view - 12))
         cv2.imshow(win, canvas)
@@ -181,6 +202,10 @@ def main():
         key = cv2.waitKey(1) & 0xFF
         if key in (ord("q"), 27):
             break
+        if key == ord("a"):
+            split = max(0.0, split - 0.05)
+        if key == ord("d"):
+            split = min(1.0, split + 0.05)
         if key == ord("s"):
             n_shot += 1
             cv2.imwrite(f"demo_capture_{n_shot}.png", canvas)
