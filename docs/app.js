@@ -1,11 +1,14 @@
 // Démo super-résolution sur iPhone (Safari) : caméra -> dégradation volontaire -> ESPCN x2 / x4 sur GPU.
 // Semaine 1 : super-résolution spatiale. Le temporel (15 -> 30 -> 60 FPS) arrive ensuite.
-import { ESPCN, compile, makeTex, makeFbo } from "./espcn_gl.js?v=3";
+import { ESPCN, compile, makeTex, makeFbo } from "./espcn_gl.js?v=5";
 
 const LR_FPS = 15;   // cadence de la vidéo dégradée
 const DOWN = 4;      // facteur de dégradation spatiale (1080p -> 480x270)
 const ZOOMS = [1, 2, 4];
 const RIGHTS = ["x4", "x2", "orig"];   // ce qui est affiché à droite de la ligne (mode rideau)
+// Options de diagnostic dans l'adresse : ?sr=0 (sans réseau), ?up=0 (caméra figée), ?cap=720 (capture 720p)
+const Q = new URLSearchParams(location.search);
+const OPT = { sr: Q.get("sr") !== "0", up: Q.get("up") !== "0", cap: Q.get("cap") === "720" ? 720 : 1080 };
 const MEASURE_EVERY = 15;  // mesure du temps GPU 1 fois par seconde (une mesure bloque le GPU)
 
 const $ = (id) => document.getElementById(id);
@@ -15,7 +18,8 @@ let gl, nets = {}, models = {}, progs = {}, tex = {}, fbo = {};
 let lrW = 0, lrH = 0, vidW = 0, vidH = 0;
 let running = false;
 const ui = { wipe: true, split: 0.5, zoom: 0, right: 0 };
-const stats = { disp: 0, cam: 0, lr: 0, ms2: 0, ms4: 0, frameMs: 0 };
+const stats = { disp: 0, cam: 0, lr: 0, ms2: 0, ms4: 0, frameMs: 0, upMs: 0, camReal: 0 };
+let uploaded = false, rvfcCount = 0;
 let nLR = 0, barH = 0, lastLabels = 0;
 const counters = { disp: 0, cam: 0, lr: 0, t: performance.now() };
 let curViews = null;
@@ -97,8 +101,16 @@ function gpuSync() {  // force la fin des calculs GPU pour mesurer le temps rée
 }
 
 function processLR() {
-  gl.bindTexture(gl.TEXTURE_2D, tex.vid);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+  const measure = (nLR++ % MEASURE_EVERY) === 0;
+  if (OPT.up || !uploaded) {
+    // copie de l'image caméra vers le GPU (mesurée 1 fois par seconde)
+    if (measure) gpuSync();
+    const tu = performance.now();
+    gl.bindTexture(gl.TEXTURE_2D, tex.vid);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+    if (measure) { gpuSync(); const d = performance.now() - tu; stats.upMs = stats.upMs ? 0.7 * stats.upMs + 0.3 * d : d; }
+    uploaded = true;
+  }
   // 1) dégradation volontaire : 1080p -> 480x270
   gl.useProgram(progs.down);
   gl.bindFramebuffer(gl.FRAMEBUFFER, fbo.lr);
@@ -110,7 +122,7 @@ function processLR() {
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   // 2) super-résolution x2 et x4. Le temps GPU n'est mesuré qu'une fois par seconde :
   //    chaque mesure force le GPU à finir, ce qui ralentirait toute la boucle.
-  const measure = (nLR++ % MEASURE_EVERY) === 0;
+  if (!OPT.sr) return;
   if (!measure) { nets[2].run(tex.lr); nets[4].run(tex.lr); return; }
   gpuSync();
   const t = performance.now();
@@ -128,7 +140,7 @@ function fit(cw, ch, a) {  // plus grand rectangle de ratio a dans cw x ch
 }
 
 function layout() {
-  const dpr = window.devicePixelRatio || 1;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);  // rendu en x2 max : 2x moins de pixels qu'en x3
   const cw = Math.round(canvas.clientWidth * dpr), chTot = Math.round(canvas.clientHeight * dpr);
   if (canvas.width !== cw || canvas.height !== chTot) { canvas.width = cw; canvas.height = chTot; }
   const ch = chTot - Math.round(barH * dpr);  // hauteur de la barre mesurée hors de la boucle  // zone utile au-dessus de la barre de boutons
@@ -237,11 +249,14 @@ function frame(now) {
   if (now - counters.t >= 1000) {
     const s = (now - counters.t) / 1000;
     stats.disp = counters.disp / s; stats.cam = counters.cam / s; stats.lr = counters.lr / s;
+    stats.camReal = rvfcCount / s; rvfcCount = 0;
     counters.disp = counters.cam = counters.lr = 0; counters.t = now;
   }
   stats.frameMs = 0.9 * stats.frameMs + 0.1 * (performance.now() - tFrame);
   if (showLabels) $("stats").textContent = `caméra ${vidW}×${vidH} ${stats.cam.toFixed(0)} FPS · affichage `
-    + `${stats.disp.toFixed(0)} FPS · boucle ${stats.frameMs.toFixed(1)} ms · WebGPU : ${navigator.gpu ? "oui" : "non"} · v3`;
+    + `${stats.disp.toFixed(0)} FPS (caméra réelle ${stats.camReal.toFixed(0)}) · boucle ${stats.frameMs.toFixed(1)} ms`
+    + ` · copie caméra→GPU ${stats.upMs.toFixed(1)} ms · WebGPU : ${navigator.gpu ? "oui" : "non"}`
+    + ` · v5${OPT.sr ? "" : " sr=0"}${OPT.up ? "" : " up=0"}${OPT.cap === 720 ? " cap=720" : ""}`;
 }
 
 // Déplacer la ligne du rideau au doigt
@@ -276,10 +291,16 @@ async function start() {
     setStatus("Ouverture de la caméra…");
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
-      video: { facingMode: "environment", width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } },
+      video: { facingMode: "environment", width: { ideal: OPT.cap === 720 ? 1280 : 1920 },
+        height: { ideal: OPT.cap === 720 ? 720 : 1080 }, frameRate: { ideal: 30 } },
     });
     video.srcObject = stream;
     await video.play();
+    // cadence réelle de la caméra, indépendante de l'affichage
+    if (video.requestVideoFrameCallback) {
+      const cb = () => { rvfcCount++; video.requestVideoFrameCallback(cb); };
+      video.requestVideoFrameCallback(cb);
+    }
     $("intro").style.display = "none";
     $("hud").style.display = "block";
     refreshButtons();

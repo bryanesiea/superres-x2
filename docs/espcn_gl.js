@@ -68,8 +68,8 @@ void main(){
   return s;
 }
 
-// Shader d'affichage : PixelShuffle + branche résiduelle bilinéaire, échantillonnage au plus proche
-// dans un rectangle (viewport) de l'écran.
+// PixelShuffle + branche résiduelle bilinéaire, calculé UNE fois par image dans une texture
+// de sortie (W*r x H*r). L'affichage ne fait ensuite qu'une copie de cette texture.
 function shuffleShader(nGroups) {
   let s = `#version 300 es
 precision highp float;
@@ -77,10 +77,7 @@ precision highp int;
 uniform highp sampler2D u_lr;   // filtre LINEAR (résiduel)
 uniform int u_r;
 uniform ivec2 u_lrSize;
-uniform vec4 u_view;            // x, y, w, h du rectangle en pixels du canvas
-uniform float u_canvasH;
 uniform int u_residual;
-uniform vec4 u_crop;            // zone de l'image affichée (x, y, w, h en 0..1) pour le zoom
 `;
   for (let g = 0; g < nGroups; g++) s += `uniform highp sampler2D u_c${g};\n`;
   s += `out vec4 o;
@@ -92,9 +89,8 @@ float ch(int k, ivec2 p){
   return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w;
 }
 void main(){
-  vec2 f = vec2(gl_FragCoord.x - u_view.x, (u_canvasH - gl_FragCoord.y) - u_view.y); // origine en haut
   ivec2 outSize = u_lrSize * u_r;
-  ivec2 X = clamp(ivec2((u_crop.xy + f / u_view.zw * u_crop.zw) * vec2(outSize)), ivec2(0), outSize - 1);
+  ivec2 X = ivec2(gl_FragCoord.xy);   // ligne 0 = haut, comme les autres textures
   ivec2 p = X / u_r;
   int i = X.y - p.y * u_r, j = X.x - p.x * u_r;
   int rr = u_r * u_r;
@@ -104,6 +100,16 @@ void main(){
 }`;
   return s;
 }
+
+// Copie d'une texture dans un rectangle de l'écran, avec zoom (crop) et filtrage linéaire.
+const BLIT_FS = `#version 300 es
+precision highp float;
+uniform sampler2D u_img; uniform vec4 u_view; uniform float u_canvasH; uniform vec4 u_crop;
+out vec4 o;
+void main(){
+  vec2 f = vec2(gl_FragCoord.x - u_view.x, (u_canvasH - gl_FragCoord.y) - u_view.y) / u_view.zw;
+  o = vec4(texture(u_img, u_crop.xy + f * u_crop.zw).rgb, 1.0);
+}`;
 
 // Transforme les poids PyTorch (o, i, k, k) en tableau de mat4 colonne-major pour chaque groupe de sortie.
 function packLayer(layer) {
@@ -145,10 +151,16 @@ export class ESPCN {
       return pk;
     });
     const last = this.layers[this.layers.length - 1];
-    this.disp = compile(gl, shuffleShader(last.nOut));
-    const d = this.disp, u = (n) => gl.getUniformLocation(d, n);
-    this.dloc = { lr: u("u_lr"), r: u("u_r"), lrSize: u("u_lrSize"), view: u("u_view"), canvasH: u("u_canvasH"),
-      residual: u("u_residual"), crop: u("u_crop"), c: [...Array(last.nOut)].map((_, g) => u("u_c" + g)) };
+    this.outW = lrW * this.scale; this.outH = lrH * this.scale;
+    this.outTex = makeTex(gl, this.outW, this.outH, { filter: gl.LINEAR, internal: gl.RGBA8, type: gl.UNSIGNED_BYTE });
+    this.outFbo = makeFbo(gl, this.outTex);
+    this.shuf = compile(gl, shuffleShader(last.nOut));
+    const u = (n) => gl.getUniformLocation(this.shuf, n);
+    this.sloc = { lr: u("u_lr"), r: u("u_r"), lrSize: u("u_lrSize"), residual: u("u_residual"),
+      c: [...Array(last.nOut)].map((_, g) => u("u_c" + g)) };
+    this.blit = compile(gl, BLIT_FS);
+    const b = (n) => gl.getUniformLocation(this.blit, n);
+    this.bloc = { img: b("u_img"), view: b("u_view"), canvasH: b("u_canvasH"), crop: b("u_crop") };
   }
 
   // lrTex : texture RGBA16F (lrW x lrH), RGB dans [0,1], ligne 0 = haut.
@@ -172,26 +184,29 @@ export class ESPCN {
       }
       inputs = L.out;
     }
-  }
-
-  // Dessine la sortie SR dans le rectangle view = [x, y, w, h] (origine en haut à gauche du canvas).
-  draw(lrTex, view, canvasH, crop = [0, 0, 1, 1]) {
-    const gl = this.gl, d = this.dloc, last = this.layers[this.layers.length - 1];
-    gl.useProgram(this.disp);
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, lrTex);
-    gl.uniform1i(d.lr, 0);
+    // PixelShuffle + résiduel -> texture de sortie (une fois par image)
+    const last = this.layers[this.layers.length - 1], d = this.sloc;
+    gl.useProgram(this.shuf);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.outFbo);
+    gl.viewport(0, 0, this.outW, this.outH);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, lrTex); gl.uniform1i(d.lr, 0);
     for (let g = 0; g < last.nOut; g++) {
-      gl.activeTexture(gl.TEXTURE1 + g);
-      gl.bindTexture(gl.TEXTURE_2D, last.out[g]);
-      gl.uniform1i(d.c[g], 1 + g);
+      gl.activeTexture(gl.TEXTURE1 + g); gl.bindTexture(gl.TEXTURE_2D, last.out[g]); gl.uniform1i(d.c[g], 1 + g);
     }
     gl.uniform1i(d.r, this.scale);
     gl.uniform2i(d.lrSize, this.W, this.H);
-    gl.uniform4f(d.view, ...view);
-    gl.uniform1f(d.canvasH, canvasH);
     gl.uniform1i(d.residual, this.residual);
-    gl.uniform4f(d.crop, ...crop);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  // Dessine la sortie SR (déjà calculée) dans le rectangle view = [x, y, w, h], origine en haut à gauche.
+  draw(lrTex, view, canvasH, crop = [0, 0, 1, 1]) {
+    const gl = this.gl, b = this.bloc;
+    gl.useProgram(this.blit);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.outTex); gl.uniform1i(b.img, 0);
+    gl.uniform4f(b.view, ...view);
+    gl.uniform1f(b.canvasH, canvasH);
+    gl.uniform4f(b.crop, ...crop);
     gl.viewport(view[0], canvasH - view[1] - view[3], view[2], view[3]);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
