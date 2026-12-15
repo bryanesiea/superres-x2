@@ -152,10 +152,11 @@ export class ESPCN {
     });
     const last = this.layers[this.layers.length - 1];
     this.outW = lrW * this.scale; this.outH = lrH * this.scale;
-    // deux sorties en alternance : l'image précédente reste disponible pour l'interpolation temporelle
-    this.outTexs = [0, 1].map(() => makeTex(gl, this.outW, this.outH, { filter: gl.LINEAR, internal: gl.RGBA8, type: gl.UNSIGNED_BYTE }));
+    // 3 sorties en anneau : précédente / actuelle (affichées et interpolées) / en cours de calcul.
+    // Le calcul peut ainsi être étalé sur plusieurs images d'écran sans toucher à ce qui est affiché.
+    this.outTexs = [0, 1, 2].map(() => makeTex(gl, this.outW, this.outH, { filter: gl.LINEAR, internal: gl.RGBA8, type: gl.UNSIGNED_BYTE }));
     this.outFbos = this.outTexs.map((t) => makeFbo(gl, t));
-    this.cur = 0;
+    this.slot = { prev: 0, cur: 1, work: 2 };
     this.shuf = compile(gl, shuffleShader(last.nOut));
     const u = (n) => gl.getUniformLocation(this.shuf, n);
     this.sloc = { lr: u("u_lr"), r: u("u_r"), lrSize: u("u_lrSize"), residual: u("u_residual"),
@@ -165,32 +166,31 @@ export class ESPCN {
     this.bloc = { img: b("u_img"), view: b("u_view"), canvasH: b("u_canvasH"), crop: b("u_crop") };
   }
 
-  // lrTex : texture RGBA16F (lrW x lrH), RGB dans [0,1], ligne 0 = haut.
-  run(lrTex) {
-    const gl = this.gl;
+  // Une couche de convolution (i = 0, 1, 2). lrTex : texture RGBA16F, RGB dans [0,1], ligne 0 = haut.
+  runLayer(i, lrTex) {
+    const gl = this.gl, L = this.layers[i];
+    const inputs = i === 0 ? [lrTex] : this.layers[i - 1].out;
     gl.viewport(0, 0, this.W, this.H);
-    let inputs = [lrTex];
-    for (const L of this.layers) {
-      gl.useProgram(L.prog);
-      gl.uniform2i(L.loc.size, this.W, this.H);
-      for (let g = 0; g < L.nIn; g++) {
-        gl.activeTexture(gl.TEXTURE0 + g);
-        gl.bindTexture(gl.TEXTURE_2D, inputs[g]);
-        gl.uniform1i(L.loc.ins[g], g);
-      }
-      for (let og = 0; og < L.nOut; og++) {
-        gl.bindFramebuffer(gl.FRAMEBUFFER, L.fbo[og]);
-        gl.uniformMatrix4fv(L.loc.w, false, L.groups[og].m);
-        gl.uniform4fv(L.loc.b, L.groups[og].b);
-        gl.drawArrays(gl.TRIANGLES, 0, 3);
-      }
-      inputs = L.out;
+    gl.useProgram(L.prog);
+    gl.uniform2i(L.loc.size, this.W, this.H);
+    for (let g = 0; g < L.nIn; g++) {
+      gl.activeTexture(gl.TEXTURE0 + g);
+      gl.bindTexture(gl.TEXTURE_2D, inputs[g]);
+      gl.uniform1i(L.loc.ins[g], g);
     }
-    // PixelShuffle + résiduel -> texture de sortie (une fois par image)
-    const last = this.layers[this.layers.length - 1], d = this.sloc;
+    for (let og = 0; og < L.nOut; og++) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, L.fbo[og]);
+      gl.uniformMatrix4fv(L.loc.w, false, L.groups[og].m);
+      gl.uniform4fv(L.loc.b, L.groups[og].b);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+  }
+
+  // PixelShuffle + résiduel -> texture "en cours" (pas encore affichée)
+  runShuffle(lrTex) {
+    const gl = this.gl, last = this.layers[this.layers.length - 1], d = this.sloc;
     gl.useProgram(this.shuf);
-    this.cur = 1 - this.cur;   // on écrit dans l'autre texture : la précédente est conservée
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.outFbos[this.cur]);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.outFbos[this.slot.work]);
     gl.viewport(0, 0, this.outW, this.outH);
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, lrTex); gl.uniform1i(d.lr, 0);
     for (let g = 0; g < last.nOut; g++) {
@@ -202,8 +202,25 @@ export class ESPCN {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
-  get outTex() { return this.outTexs[this.cur]; }       // image SR la plus récente
-  get prevTex() { return this.outTexs[1 - this.cur]; }  // image SR précédente
+  // Liste des étapes du réseau, pour les répartir sur plusieurs images d'écran.
+  tasks(lrTex) {
+    return [...this.layers.map((_, i) => () => this.runLayer(i, lrTex)), () => this.runShuffle(lrTex)];
+  }
+
+  // Rend visible l'image calculée : en cours -> actuelle -> précédente.
+  commit() {
+    const { prev, cur, work } = this.slot;
+    this.slot = { prev: cur, cur: work, work: prev };
+  }
+
+  // Tout le réseau d'un coup (tests, mesures).
+  run(lrTex) {
+    for (const t of this.tasks(lrTex)) t();
+    this.commit();
+  }
+
+  get outTex() { return this.outTexs[this.slot.cur]; }    // image SR la plus récente
+  get prevTex() { return this.outTexs[this.slot.prev]; }  // image SR précédente
 
   // Dessine la sortie SR (déjà calculée) dans le rectangle view = [x, y, w, h], origine en haut à gauche.
   draw(lrTex, view, canvasH, crop = [0, 0, 1, 1]) {

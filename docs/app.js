@@ -5,7 +5,7 @@
 //   vue 3 : SR spatiale x4 + temporelle x4 (60 FPS)
 // Semaine 2 : interpolation temporelle naïve (répétition / mélange) pour montrer les problèmes
 // de déplacement et d'occlusion, qui seront traités ensuite par un réseau d'interpolation.
-import { ESPCN, compile, makeTex, makeFbo } from "./espcn_gl.js?v=6";
+import { ESPCN, compile, makeTex, makeFbo } from "./espcn_gl.js?v=7";
 
 const LR_FPS = 15;   // cadence de la vidéo dégradée
 const DOWN = 4;      // facteur de dégradation spatiale (1080p -> 480x270)
@@ -17,7 +17,10 @@ const TFACTOR = { lr: 1, x2: 2, x4: 4 };      // images affichées par image dé
 // Options de diagnostic dans l'adresse : ?sr=0 (sans réseau), ?up=0 (caméra figée), ?cap=720 (capture 720p)
 const Q = new URLSearchParams(location.search);
 const OPT = { sr: Q.get("sr") !== "0", up: Q.get("up") !== "0", cap: Q.get("cap") === "720" ? 720 : 1080 };
-const MEASURE_EVERY = 15;  // mesure du temps GPU 1 fois par seconde (une mesure bloque le GPU)
+const MEASURE_EVERY = 60;  // mesure des temps GPU toutes les 60 images dégradées (~4 s) : une mesure bloque le GPU
+// Étapes de calcul GPU par image d'écran : le travail d'une image dégradée (copie caméra + SR x2 + SR x4,
+// 9 étapes) est étalé sur ~3 images d'écran pour ne jamais dépasser le budget de 16,7 ms (60 Hz).
+const TPF = Math.max(1, parseInt(Q.get("tpf") || "3", 10));
 
 const $ = (id) => document.getElementById(id);
 const canvas = $("c");
@@ -27,7 +30,8 @@ let lrW = 0, lrH = 0, vidW = 0, vidH = 0;
 let running = false;
 const ui = { wipe: false, split: 0.5, zoom: 0, right: 0, method: 0 };
 const stats = { disp: 0, cam: 0, lr: 0, ms2: 0, ms4: 0, frameMs: 0, upMs: 0, camReal: 0, vfps: { lr: 0, x2: 0, x4: 0 } };
-let uploaded = false, rvfcCount = 0, lrCur = 0, nLR = 0, barH = 0, lastLabels = 0, curViews = null;
+let uploaded = false, rvfcCount = 0, nLR = 0, nStart = 0, barH = 0, lastLabels = 0, curViews = null;
+let lrIdx = { prev: 0, cur: 1, work: 2 }, queue = [], pairStart = 0;
 const counters = { disp: 0, cam: 0, lr: 0, t: performance.now(), views: { lr: 0, x2: 0, x4: 0 } };
 const lastShown = { lr: "", x2: "", x4: "" };   // pour compter les images réellement différentes par vue
 
@@ -99,12 +103,12 @@ function ensureSize() {
   if (video.videoWidth === vidW && video.videoHeight === vidH) return;
   vidW = video.videoWidth; vidH = video.videoHeight;
   lrW = Math.floor(vidW / DOWN); lrH = Math.floor(vidH / DOWN);
-  // deux images dégradées en alternance : la précédente sert à l'interpolation
-  tex.lr = [0, 1].map(() => makeTex(gl, lrW, lrH, { filter: gl.LINEAR }));
+  // 3 images dégradées en anneau : précédente / actuelle (affichées) / en cours de calcul
+  tex.lr = [0, 1, 2].map(() => makeTex(gl, lrW, lrH, { filter: gl.LINEAR }));
   fbo.lr = tex.lr.map((t) => makeFbo(gl, t));
   nets[2] = new ESPCN(gl, models[2], lrW, lrH);
   nets[4] = new ESPCN(gl, models[4], lrW, lrH);
-  nLR = 0;
+  nLR = 0; nStart = 0; queue = []; lrIdx = { prev: 0, cur: 1, work: 2 };
 }
 
 function gpuSync() {  // force la fin des calculs GPU pour mesurer le temps réel
@@ -113,10 +117,8 @@ function gpuSync() {  // force la fin des calculs GPU pour mesurer le temps rée
   gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
 }
 
-// Nouvelle image dégradée (15 fois par seconde) + super-résolution x2 et x4.
-function processLR() {
-  const measure = (nLR % MEASURE_EVERY) === 0;
-  nLR++;
+// Copie de l'image caméra vers le GPU + dégradation volontaire (1080p -> 480x270) dans la texture i.
+function uploadDown(i, measure = false) {
   if (OPT.up || !uploaded) {
     if (measure) gpuSync();
     const tu = performance.now();
@@ -125,26 +127,54 @@ function processLR() {
     if (measure) { gpuSync(); const d = performance.now() - tu; stats.upMs = stats.upMs ? 0.7 * stats.upMs + 0.3 * d : d; }
     uploaded = true;
   }
-  lrCur = 1 - lrCur;   // l'image dégradée précédente est conservée
   gl.useProgram(progs.down);
-  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo.lr[lrCur]);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo.lr[i]);
   gl.viewport(0, 0, lrW, lrH);
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex.vid);
   gl.uniform1i(gl.getUniformLocation(progs.down, "u_vid"), 0);
   gl.uniform2f(gl.getUniformLocation(progs.down, "u_vidSize"), vidW, vidH);
   gl.uniform2f(gl.getUniformLocation(progs.down, "u_lrSize"), lrW, lrH);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
-  if (!OPT.sr) return;
-  const lr = tex.lr[lrCur];
-  if (!measure) { nets[2].run(lr); nets[4].run(lr); return; }
-  gpuSync();
-  const t = performance.now();
-  nets[2].run(lr); gpuSync();
-  const t2 = performance.now();
-  nets[4].run(lr); gpuSync();
-  const t4 = performance.now();
-  stats.ms2 = stats.ms2 ? 0.7 * stats.ms2 + 0.3 * (t2 - t) : t2 - t;
-  stats.ms4 = stats.ms4 ? 0.7 * stats.ms4 + 0.3 * (t4 - t2) : t4 - t2;
+}
+
+// Le nouveau trio (dégradé, SR x2, SR x4) devient visible d'un coup : l'interpolation repart de t = 0.
+function commitAll() {
+  lrIdx = { prev: lrIdx.cur, cur: lrIdx.work, work: lrIdx.prev };
+  if (OPT.sr) { nets[2].commit(); nets[4].commit(); }
+  pairStart = performance.now();
+  nLR++; counters.lr++;
+}
+
+// Prépare le travail d'une nouvelle image dégradée (15 fois par seconde).
+function startPipeline() {
+  const w = lrIdx.work, lr = tex.lr[w];
+  const measure = (nStart++ % MEASURE_EVERY) === 0;
+  if (measure && OPT.sr) {
+    // de temps en temps : tout d'un coup, avec mesure des temps GPU réels
+    uploadDown(w, true);
+    gpuSync();
+    const t = performance.now();
+    for (const f of nets[2].tasks(lr)) f();
+    gpuSync();
+    const t2 = performance.now();
+    for (const f of nets[4].tasks(lr)) f();
+    gpuSync();
+    const t4 = performance.now();
+    stats.ms2 = stats.ms2 ? 0.7 * stats.ms2 + 0.3 * (t2 - t) : t2 - t;
+    stats.ms4 = stats.ms4 ? 0.7 * stats.ms4 + 0.3 * (t4 - t2) : t4 - t2;
+    commitAll();
+    return;
+  }
+  queue = [() => uploadDown(w)];
+  if (OPT.sr) queue.push(...nets[2].tasks(lr), ...nets[4].tasks(lr));
+  queue.push(commitAll);
+}
+
+// Exécute au plus TPF étapes GPU pendant cette image d'écran.
+function runQueue() {
+  let n = 0;
+  while (queue.length && n < TPF) { queue.shift()(); n++; }
+  if (queue.length === 1 && queue[0] === commitAll) queue.shift()();   // le commit ne coûte rien
 }
 
 function fit(cw, ch, a) {  // plus grand rectangle de ratio a dans cw x ch
@@ -208,7 +238,7 @@ function drawContent(kind, view, ch, crop, phase) {
   const key = `${nLR}:${t}`;                            // image réellement différente ?
   if (lastShown[kind] !== key) { lastShown[kind] = key; counters.views[kind]++; }
   // L'interpolation va de l'image précédente (t = 0) à l'image actuelle (t = 1) : une image de retard.
-  if (kind === "lr") drawMix(tex.lr[1 - lrCur], tex.lr[1 - lrCur], 0, [lrW, lrH], view, ch, true, crop);
+  if (kind === "lr") drawMix(tex.lr[lrIdx.prev], tex.lr[lrIdx.prev], 0, [lrW, lrH], view, ch, true, crop);
   else {
     const n = nets[kind === "x2" ? 2 : 4];
     drawMix(n.prevTex, n.outTex, t, [n.outW, n.outH], view, ch, false, crop);
@@ -244,13 +274,14 @@ function frame(now) {
   counters.disp++;
   if (video.currentTime !== lastVidTime) { lastVidTime = video.currentTime; counters.cam++; }
   const period = 1000 / LR_FPS;
-  if (now - lastLR >= period - 2) {   // nouvelle image dégradée 15 fois par seconde
+  if (!queue.length && now - lastLR >= period - 2) {   // nouvelle image dégradée 15 fois par seconde
     lastLR = now - lastLR < 2 * period ? lastLR + period : now;  // cadence régulière
-    processLR();
-    counters.lr++;
+    startPipeline();
   }
+  runQueue();
   if (nLR < 2) return;  // il faut deux images pour interpoler
-  const phase = Math.min(Math.max((now - lastLR) / period, 0), 0.999);  // position entre 2 images dégradées
+  // position entre l'image précédente (0) et l'actuelle (1), comptée depuis leur mise à disposition
+  const phase = Math.min(Math.max((performance.now() - pairStart) / period, 0), 0.999);
   const { views, ch, dpr } = layout();
   curViews = { views, dpr };
   const crop = cropRect();
@@ -289,7 +320,7 @@ function frame(now) {
   stats.frameMs = 0.9 * stats.frameMs + 0.1 * (performance.now() - tFrame);
   if (showLabels) $("stats").textContent = `caméra ${vidW}×${vidH} · écran ${stats.disp.toFixed(0)} FPS`
     + ` (caméra réelle ${stats.camReal.toFixed(0)}) · boucle ${stats.frameMs.toFixed(1)} ms`
-    + ` · copie ${stats.upMs.toFixed(1)} ms · v6${OPT.sr ? "" : " sr=0"}${OPT.up ? "" : " up=0"}${OPT.cap === 720 ? " cap=720" : ""}`;
+    + ` · copie ${stats.upMs.toFixed(1)} ms · v7${TPF !== 3 ? " tpf=" + TPF : ""}${OPT.sr ? "" : " sr=0"}${OPT.up ? "" : " up=0"}${OPT.cap === 720 ? " cap=720" : ""}`;
 }
 
 // Déplacer la ligne du rideau au doigt
