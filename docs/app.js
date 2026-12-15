@@ -5,7 +5,7 @@
 //   vue 3 : SR spatiale x4 + temporelle x4 (60 FPS)
 // Semaine 2 : interpolation temporelle naïve (répétition / mélange) pour montrer les problèmes
 // de déplacement et d'occlusion, qui seront traités ensuite par un réseau d'interpolation.
-import { ESPCN, compile, makeTex, makeFbo } from "./espcn_gl.js?v=9";
+import { ESPCN, compile, makeTex, makeFbo } from "./espcn_gl.js?v=10";
 
 const LR_FPS = 15;   // cadence de la vidéo dégradée
 const DOWN = 4;      // facteur de dégradation spatiale (1080p -> 480x270)
@@ -32,7 +32,7 @@ let running = false;
 const ui = { wipe: false, split: 0.5, zoom: 0, right: 0, method: 0 };
 const stats = { disp: 0, cam: 0, lr: 0, ms2: 0, ms4: 0, frameMs: 0, upMs: 0, camReal: 0, vfps: { lr: 0, x2: 0, x4: 0 } };
 let uploaded = false, rvfcCount = 0, nLR = 0, nStart = 0, barH = 0, lastLabels = 0, curViews = null;
-let lrIdx = { prev: 0, cur: 1, work: 2 }, queue = [], pairStart = 0, budget = 0;
+let lrIdx = { prev: 0, cur: 1, work: 2 }, queue = [], pairStart = 0;
 const counters = { disp: 0, cam: 0, lr: 0, t: performance.now(), views: { lr: 0, x2: 0, x4: 0 } };
 const lastShown = { lr: "", x2: "", x4: "" };   // pour compter les images réellement différentes par vue
 
@@ -166,20 +166,24 @@ function startPipeline() {
     commitAll();
     return;
   }
-  queue = [{ fn: () => uploadDown(w), w: 8 * vidW * vidH / 16 }];   // coût estimé de la copie + réduction
-  if (OPT.sr) queue.push(...nets[2].tasks(lr), ...nets[4].tasks(lr));
-  budget = queue.reduce((a, t) => a + t.w, 0) / SPREAD;   // même quantité de travail par image d'écran
-  queue.push({ fn: commitAll, w: 0 });
+  const tasks = [{ fn: () => uploadDown(w), w: 8 * vidW * vidH / 16 }];   // coût estimé de la copie + réduction
+  if (OPT.sr) tasks.push(...nets[2].tasks(lr), ...nets[4].tasks(lr));
+  // Découpage en EXACTEMENT SPREAD paquets de coût égal (une passe va dans le paquet où tombe son milieu)
+  const total = tasks.reduce((a, t) => a + t.w, 0);
+  queue = Array.from({ length: SPREAD }, () => []);
+  let cum = 0;
+  for (const t of tasks) {
+    const k = Math.min(SPREAD - 1, Math.floor((cum + t.w / 2) / (total / SPREAD)));
+    queue[k].push(t); cum += t.w;
+  }
+  queue = queue.filter((c) => c.length);
 }
 
-// Exécute des passes GPU jusqu'à la part de travail prévue pour cette image d'écran.
+// Exécute le paquet de passes GPU prévu pour cette image d'écran ; après le dernier, l'image est publiée.
 function runQueue() {
-  let spent = 0;
-  while (queue.length && (spent === 0 || spent + queue[0].w <= budget * 1.05)) {
-    const t = queue.shift(); t.fn(); spent += t.w;
-    if (t.w === 0) break;
-  }
-  if (queue.length === 1 && queue[0].w === 0) queue.shift().fn();   // le commit ne coûte rien
+  if (!queue.length) return;
+  for (const t of queue.shift()) t.fn();
+  if (!queue.length) commitAll();
 }
 
 function fit(cw, ch, a) {  // plus grand rectangle de ratio a dans cw x ch
@@ -329,7 +333,7 @@ function frame(now) {
   stats.frameMs = 0.9 * stats.frameMs + 0.1 * (performance.now() - tFrame);
   if (showLabels) $("stats").textContent = `caméra ${vidW}×${vidH} · écran ${stats.disp.toFixed(0)} FPS`
     + ` (caméra réelle ${stats.camReal.toFixed(0)}) · boucle ${stats.frameMs.toFixed(1)} ms`
-    + ` · copie ${stats.upMs.toFixed(1)} ms · v9${SPREAD !== 3 ? " tpf=" + SPREAD : ""}${MEASURE ? "" : " m=0"}${OPT.sr ? "" : " sr=0"}${OPT.up ? "" : " up=0"}${OPT.cap === 720 ? " cap=720" : ""}`;
+    + ` · copie ${stats.upMs.toFixed(1)} ms · v10${SPREAD !== 3 ? " tpf=" + SPREAD : ""}${MEASURE ? "" : " m=0"}${OPT.sr ? "" : " sr=0"}${OPT.up ? "" : " up=0"}${OPT.cap === 720 ? " cap=720" : ""}`;
 }
 
 // Déplacer la ligne du rideau au doigt
