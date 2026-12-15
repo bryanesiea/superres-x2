@@ -21,10 +21,12 @@
   #hud { display: none; }
   .lbl { position: fixed; padding: 3px 7px; border-radius: 6px; background: rgba(0,0,0,.6);
     font-size: 12px; font-variant-numeric: tabular-nums; pointer-events: none; }
-  #bar { position: fixed; left: 0; right: 0; bottom: 0; display: flex; gap: 10px; align-items: center;
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    justify-content: center;
     padding: 8px 10px calc(8px + env(safe-area-inset-bottom)); background: rgba(0,0,0,.65); }
-  #stats { flex: 1; font-size: 12px; color: #bbb; font-variant-numeric: tabular-nums; }
-  #bar button { padding: 8px 12px; background: #333; }
+  #stats { flex: 1 1 100%; font-size: 11px; color: #bbb; font-variant-numeric: tabular-nums; }
+  #bar button { padding: 10px 14px; background: #333; flex: 1; max-width: 140px; }
+  #c { touch-action: none; }
   #bar button.on { background: #2f6fed; }
 </style>
 </head>
@@ -34,6 +36,7 @@
 
 <div id="intro">
   <h1>Super-résolution en temps réel</h1>
+  <p>Glisse le doigt sur l'image pour déplacer la ligne : à gauche l'image dégradée, à droite la reconstruction.</p>
   <p>La caméra filme en 1080p, l'image est volontairement dégradée (4× moins de pixels, 15 images/s),
      puis reconstruite par le réseau ESPCN en ×2 et ×4, directement sur le GPU du téléphone.</p>
   <button id="start">Démarrer la caméra</button>
@@ -46,7 +49,9 @@
   <div class="lbl" id="l2"></div>
   <div id="bar">
     <div id="stats"></div>
-    <button id="orig">Original</button>
+    <button id="mode">Rideau</button>
+    <button id="right">×4</button>
+    <button id="zoom">Zoom 1×</button>
   </div>
 </div>
 

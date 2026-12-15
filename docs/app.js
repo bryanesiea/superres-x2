@@ -4,15 +4,19 @@ import { ESPCN, compile, makeTex, makeFbo } from "./espcn_gl.js";
 
 const LR_FPS = 15;   // cadence de la vidéo dégradée
 const DOWN = 4;      // facteur de dégradation spatiale (1080p -> 480x270)
+const ZOOMS = [1, 2, 4];
+const RIGHTS = ["x4", "x2", "orig"];   // ce qui est affiché à droite de la ligne (mode rideau)
 
 const $ = (id) => document.getElementById(id);
 const canvas = $("c");
 const video = $("v");
 let gl, nets = {}, models = {}, progs = {}, tex = {}, fbo = {};
 let lrW = 0, lrH = 0, vidW = 0, vidH = 0;
-let showOriginal = false, running = false;
+let running = false;
+const ui = { wipe: true, split: 0.5, zoom: 0, right: 0 };
 const stats = { disp: 0, cam: 0, lr: 0, ms2: 0, ms4: 0 };
 const counters = { disp: 0, cam: 0, lr: 0, t: performance.now() };
+let curViews = null;
 
 const DOWN_FS = `#version 300 es
 precision highp float;
@@ -32,10 +36,11 @@ void main(){
 const VIEW_FS = `#version 300 es
 precision highp float;
 uniform sampler2D u_img; uniform vec2 u_size; uniform vec4 u_view; uniform float u_canvasH;
-uniform int u_nearest;
+uniform int u_nearest; uniform vec4 u_crop;
 out vec4 o;
 void main(){
   vec2 f = vec2(gl_FragCoord.x - u_view.x, (u_canvasH - gl_FragCoord.y) - u_view.y) / u_view.zw;
+  f = u_crop.xy + f * u_crop.zw;
   if (u_nearest == 1) {
     ivec2 X = clamp(ivec2(f * u_size), ivec2(0), ivec2(u_size) - 1);
     o = vec4(texelFetch(u_img, X, 0).rgb, 1.0);
@@ -103,7 +108,7 @@ function processLR() {
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   // 2) super-résolution x2 et x4 (temps mesurés séparément)
   gpuSync();
-  let t = performance.now();
+  const t = performance.now();
   nets[2].run(tex.lr); gpuSync();
   const t2 = performance.now();
   nets[4].run(tex.lr); gpuSync();
@@ -112,11 +117,22 @@ function processLR() {
   stats.ms4 = 0.8 * stats.ms4 + 0.2 * (t4 - t2);
 }
 
+function fit(cw, ch, a) {  // plus grand rectangle de ratio a dans cw x ch
+  const w = Math.min(cw, ch * a);
+  return [Math.floor(w), Math.floor(w / a)];
+}
+
 function layout() {
   const dpr = window.devicePixelRatio || 1;
-  const cw = Math.round(canvas.clientWidth * dpr), ch = Math.round(canvas.clientHeight * dpr);
-  if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+  const cw = Math.round(canvas.clientWidth * dpr), chTot = Math.round(canvas.clientHeight * dpr);
+  if (canvas.width !== cw || canvas.height !== chTot) { canvas.width = cw; canvas.height = chTot; }
+  const barH = Math.round($("bar").getBoundingClientRect().height * dpr);
+  const ch = chTot - barH;  // zone utile au-dessus de la barre de boutons
   const a = vidW / vidH, gap = 6 * dpr;
+  if (ui.wipe) {
+    const [w, h] = fit(cw, ch, a);
+    return { views: [[Math.round((cw - w) / 2), Math.round((ch - h) / 2), w, h]], ch: chTot, dpr };
+  }
   // 3 vues en colonne ou en ligne : on garde la disposition qui donne les plus grandes vues
   const colW = Math.min(cw, ((ch - 2 * gap) / 3) * a), rowW = Math.min((cw - 2 * gap) / 3, ch * a);
   const vertical = colW >= rowW, w = Math.floor(vertical ? colW : rowW), h = Math.floor(w / a);
@@ -126,10 +142,15 @@ function layout() {
     const y = vertical ? (ch - 3 * h - 2 * gap) / 2 + i * (h + gap) : (ch - h) / 2;
     views.push([Math.round(x), Math.round(y), w, h]);
   }
-  return { views, ch, dpr };
+  return { views, ch: chTot, dpr };
 }
 
-function drawView(img, size, view, canvasH, nearest) {
+function cropRect() {  // zoom numérique centré
+  const z = ZOOMS[ui.zoom], s = 1 / z;
+  return [(1 - s) / 2, (1 - s) / 2, s, s];
+}
+
+function drawView(img, size, view, canvasH, nearest, crop) {
   gl.useProgram(progs.view);
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, img);
   gl.uniform1i(gl.getUniformLocation(progs.view, "u_img"), 0);
@@ -137,14 +158,31 @@ function drawView(img, size, view, canvasH, nearest) {
   gl.uniform4f(gl.getUniformLocation(progs.view, "u_view"), ...view);
   gl.uniform1f(gl.getUniformLocation(progs.view, "u_canvasH"), canvasH);
   gl.uniform1i(gl.getUniformLocation(progs.view, "u_nearest"), nearest ? 1 : 0);
+  gl.uniform4f(gl.getUniformLocation(progs.view, "u_crop"), ...crop);
   gl.viewport(view[0], canvasH - view[1] - view[3], view[2], view[3]);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 }
 
-function placeLabel(el, view, dpr, text) {
-  el.style.left = view[0] / dpr + 6 + "px";
-  el.style.top = view[1] / dpr + 6 + "px";
+function drawContent(kind, view, ch, crop) {
+  if (kind === "lr") drawView(tex.lr, [lrW, lrH], view, ch, true, crop);
+  else if (kind === "x2") nets[2].draw(tex.lr, view, ch, crop);
+  else if (kind === "x4") nets[4].draw(tex.lr, view, ch, crop);
+  else drawView(tex.vid, [vidW, vidH], view, ch, false, crop);
+}
+
+function labelFor(kind) {
+  if (kind === "lr") return `Dégradé ${lrW}×${lrH} · ${stats.lr.toFixed(0)} FPS`;
+  if (kind === "x2") return `SR ×2 ${lrW * 2}×${lrH * 2} · ${stats.ms2.toFixed(1)} ms`;
+  if (kind === "x4") return `SR ×4 ${lrW * 4}×${lrH * 4} · ${stats.ms4.toFixed(1)} ms`;
+  return `Original ${vidW}×${vidH}`;
+}
+
+function placeLabel(el, x, y, text, right = false) {
+  el.style.display = "block";
   el.textContent = text;
+  el.style.left = right ? "" : x + "px";
+  el.style.right = right ? x + "px" : "";
+  el.style.top = y + "px";
 }
 
 let lastLR = -1e9, lastVidTime = -1;
@@ -161,26 +199,60 @@ function frame(now) {
     counters.lr++;
   }
   const { views, ch, dpr } = layout();
+  curViews = { views, dpr };
+  const crop = cropRect();
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.disable(gl.SCISSOR_TEST);
   gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
-  drawView(tex.lr, [lrW, lrH], views[0], ch, true);
-  nets[2].draw(tex.lr, views[1], ch);
-  if (showOriginal) drawView(tex.vid, [vidW, vidH], views[2], ch, false);
-  else nets[4].draw(tex.lr, views[2], ch);
+
+  if (ui.wipe) {
+    const v = views[0], x = v[0] + Math.round(v[2] * ui.split), right = RIGHTS[ui.right];
+    const yGL = ch - v[1] - v[3];
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(v[0], yGL, x - v[0], v[3]);            // gauche : dégradé
+    drawContent("lr", v, ch, crop);
+    gl.scissor(x, yGL, v[0] + v[2] - x, v[3]);        // droite : SR ou original
+    drawContent(right, v, ch, crop);
+    gl.scissor(x - Math.round(dpr), yGL, Math.max(2, Math.round(2 * dpr)), v[3]);  // ligne blanche
+    gl.clearColor(1, 1, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.disable(gl.SCISSOR_TEST);
+    placeLabel($("l0"), v[0] / dpr + 8, v[1] / dpr + 8, labelFor("lr"));
+    placeLabel($("l1"), (canvas.width - v[0] - v[2]) / dpr + 8, v[1] / dpr + 8, labelFor(right), true);
+    $("l2").style.display = "none";
+  } else {
+    ["lr", "x2", "x4"].forEach((k, i) => drawContent(k, views[i], ch, crop));
+    ["l0", "l1", "l2"].forEach((id, i) =>
+      placeLabel($(id), views[i][0] / dpr + 6, views[i][1] / dpr + 6, labelFor(["lr", "x2", "x4"][i])));
+  }
 
   if (now - counters.t >= 1000) {
     const s = (now - counters.t) / 1000;
     stats.disp = counters.disp / s; stats.cam = counters.cam / s; stats.lr = counters.lr / s;
     counters.disp = counters.cam = counters.lr = 0; counters.t = now;
   }
-  placeLabel($("l0"), views[0], dpr, `Dégradé ${lrW}×${lrH} · ${stats.lr.toFixed(0)} FPS`);
-  placeLabel($("l1"), views[1], dpr, `SR ×2 ${lrW * 2}×${lrH * 2} · ${stats.ms2.toFixed(1)} ms`);
-  placeLabel($("l2"), views[2], dpr, showOriginal ? `Original ${vidW}×${vidH}` :
-    `SR ×4 ${lrW * 4}×${lrH * 4} · ${stats.ms4.toFixed(1)} ms`);
   $("stats").textContent = `caméra ${vidW}×${vidH} ${stats.cam.toFixed(0)} FPS · affichage ${stats.disp.toFixed(0)} FPS`
     + ` · WebGPU : ${navigator.gpu ? "oui" : "non"}`;
 }
+
+// Déplacer la ligne du rideau au doigt
+function onPointer(e) {
+  if (!ui.wipe || !curViews || (e.type === "pointermove" && e.buttons === 0 && e.pointerType === "mouse")) return;
+  const v = curViews.views[0], x = e.clientX * curViews.dpr;
+  ui.split = Math.min(1, Math.max(0, (x - v[0]) / v[2]));
+}
+canvas.addEventListener("pointerdown", onPointer);
+canvas.addEventListener("pointermove", onPointer);
+
+function refreshButtons() {
+  $("mode").textContent = ui.wipe ? "Rideau" : "3 vues";
+  $("right").textContent = { x4: "×4", x2: "×2", orig: "Original" }[RIGHTS[ui.right]];
+  $("right").style.display = ui.wipe ? "" : "none";
+  $("zoom").textContent = `Zoom ${ZOOMS[ui.zoom]}×`;
+}
+$("mode").onclick = () => { ui.wipe = !ui.wipe; refreshButtons(); };
+$("right").onclick = () => { ui.right = (ui.right + 1) % RIGHTS.length; refreshButtons(); };
+$("zoom").onclick = () => { ui.zoom = (ui.zoom + 1) % ZOOMS.length; refreshButtons(); };
 
 async function start() {
   try {
@@ -197,6 +269,7 @@ async function start() {
     await video.play();
     $("intro").style.display = "none";
     $("hud").style.display = "block";
+    refreshButtons();
     running = true;
     requestAnimationFrame(frame);
   } catch (e) {
@@ -207,5 +280,4 @@ async function start() {
 }
 
 $("start").onclick = start;
-$("orig").onclick = () => { showOriginal = !showOriginal; $("orig").classList.toggle("on", showOriginal); };
-window.__sr = { stats, nets, get gl() { return gl; } };  // accès pour les tests
+window.__sr = { stats, nets, ui, get gl() { return gl; } };  // accès pour les tests

@@ -80,6 +80,7 @@ uniform ivec2 u_lrSize;
 uniform vec4 u_view;            // x, y, w, h du rectangle en pixels du canvas
 uniform float u_canvasH;
 uniform int u_residual;
+uniform vec4 u_crop;            // zone de l'image affichée (x, y, w, h en 0..1) pour le zoom
 `;
   for (let g = 0; g < nGroups; g++) s += `uniform highp sampler2D u_c${g};\n`;
   s += `out vec4 o;
@@ -93,7 +94,7 @@ float ch(int k, ivec2 p){
 void main(){
   vec2 f = vec2(gl_FragCoord.x - u_view.x, (u_canvasH - gl_FragCoord.y) - u_view.y); // origine en haut
   ivec2 outSize = u_lrSize * u_r;
-  ivec2 X = clamp(ivec2(f / u_view.zw * vec2(outSize)), ivec2(0), outSize - 1);
+  ivec2 X = clamp(ivec2((u_crop.xy + f / u_view.zw * u_crop.zw) * vec2(outSize)), ivec2(0), outSize - 1);
   ivec2 p = X / u_r;
   int i = X.y - p.y * u_r, j = X.x - p.x * u_r;
   int rr = u_r * u_r;
@@ -147,7 +148,7 @@ export class ESPCN {
     this.disp = compile(gl, shuffleShader(last.nOut));
     const d = this.disp, u = (n) => gl.getUniformLocation(d, n);
     this.dloc = { lr: u("u_lr"), r: u("u_r"), lrSize: u("u_lrSize"), view: u("u_view"), canvasH: u("u_canvasH"),
-      residual: u("u_residual"), c: [...Array(last.nOut)].map((_, g) => u("u_c" + g)) };
+      residual: u("u_residual"), crop: u("u_crop"), c: [...Array(last.nOut)].map((_, g) => u("u_c" + g)) };
   }
 
   // lrTex : texture RGBA16F (lrW x lrH), RGB dans [0,1], ligne 0 = haut.
@@ -174,7 +175,7 @@ export class ESPCN {
   }
 
   // Dessine la sortie SR dans le rectangle view = [x, y, w, h] (origine en haut à gauche du canvas).
-  draw(lrTex, view, canvasH) {
+  draw(lrTex, view, canvasH, crop = [0, 0, 1, 1]) {
     const gl = this.gl, d = this.dloc, last = this.layers[this.layers.length - 1];
     gl.useProgram(this.disp);
     gl.activeTexture(gl.TEXTURE0);
@@ -190,6 +191,7 @@ export class ESPCN {
     gl.uniform4f(d.view, ...view);
     gl.uniform1f(d.canvasH, canvasH);
     gl.uniform1i(d.residual, this.residual);
+    gl.uniform4f(d.crop, ...crop);
     gl.viewport(view[0], canvasH - view[1] - view[3], view[2], view[3]);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
