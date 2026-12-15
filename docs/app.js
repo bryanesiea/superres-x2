@@ -1,11 +1,12 @@
 // Démo super-résolution sur iPhone (Safari) : caméra -> dégradation volontaire -> ESPCN x2 / x4 sur GPU.
 // Semaine 1 : super-résolution spatiale. Le temporel (15 -> 30 -> 60 FPS) arrive ensuite.
-import { ESPCN, compile, makeTex, makeFbo } from "./espcn_gl.js";
+import { ESPCN, compile, makeTex, makeFbo } from "./espcn_gl.js?v=3";
 
 const LR_FPS = 15;   // cadence de la vidéo dégradée
 const DOWN = 4;      // facteur de dégradation spatiale (1080p -> 480x270)
 const ZOOMS = [1, 2, 4];
 const RIGHTS = ["x4", "x2", "orig"];   // ce qui est affiché à droite de la ligne (mode rideau)
+const MEASURE_EVERY = 15;  // mesure du temps GPU 1 fois par seconde (une mesure bloque le GPU)
 
 const $ = (id) => document.getElementById(id);
 const canvas = $("c");
@@ -14,7 +15,8 @@ let gl, nets = {}, models = {}, progs = {}, tex = {}, fbo = {};
 let lrW = 0, lrH = 0, vidW = 0, vidH = 0;
 let running = false;
 const ui = { wipe: true, split: 0.5, zoom: 0, right: 0 };
-const stats = { disp: 0, cam: 0, lr: 0, ms2: 0, ms4: 0 };
+const stats = { disp: 0, cam: 0, lr: 0, ms2: 0, ms4: 0, frameMs: 0 };
+let nLR = 0, barH = 0, lastLabels = 0;
 const counters = { disp: 0, cam: 0, lr: 0, t: performance.now() };
 let curViews = null;
 
@@ -106,15 +108,18 @@ function processLR() {
   gl.uniform2f(gl.getUniformLocation(progs.down, "u_vidSize"), vidW, vidH);
   gl.uniform2f(gl.getUniformLocation(progs.down, "u_lrSize"), lrW, lrH);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
-  // 2) super-résolution x2 et x4 (temps mesurés séparément)
+  // 2) super-résolution x2 et x4. Le temps GPU n'est mesuré qu'une fois par seconde :
+  //    chaque mesure force le GPU à finir, ce qui ralentirait toute la boucle.
+  const measure = (nLR++ % MEASURE_EVERY) === 0;
+  if (!measure) { nets[2].run(tex.lr); nets[4].run(tex.lr); return; }
   gpuSync();
   const t = performance.now();
   nets[2].run(tex.lr); gpuSync();
   const t2 = performance.now();
   nets[4].run(tex.lr); gpuSync();
   const t4 = performance.now();
-  stats.ms2 = 0.8 * stats.ms2 + 0.2 * (t2 - t);
-  stats.ms4 = 0.8 * stats.ms4 + 0.2 * (t4 - t2);
+  stats.ms2 = stats.ms2 ? 0.7 * stats.ms2 + 0.3 * (t2 - t) : t2 - t;
+  stats.ms4 = stats.ms4 ? 0.7 * stats.ms4 + 0.3 * (t4 - t2) : t4 - t2;
 }
 
 function fit(cw, ch, a) {  // plus grand rectangle de ratio a dans cw x ch
@@ -126,8 +131,7 @@ function layout() {
   const dpr = window.devicePixelRatio || 1;
   const cw = Math.round(canvas.clientWidth * dpr), chTot = Math.round(canvas.clientHeight * dpr);
   if (canvas.width !== cw || canvas.height !== chTot) { canvas.width = cw; canvas.height = chTot; }
-  const barH = Math.round($("bar").getBoundingClientRect().height * dpr);
-  const ch = chTot - barH;  // zone utile au-dessus de la barre de boutons
+  const ch = chTot - Math.round(barH * dpr);  // hauteur de la barre mesurée hors de la boucle  // zone utile au-dessus de la barre de boutons
   const a = vidW / vidH, gap = 6 * dpr;
   if (ui.wipe) {
     const [w, h] = fit(cw, ch, a);
@@ -178,6 +182,7 @@ function labelFor(kind) {
 }
 
 function placeLabel(el, x, y, text, right = false) {
+  if (!showLabels) return;
   el.style.display = "block";
   el.textContent = text;
   el.style.left = right ? "" : x + "px";
@@ -185,11 +190,14 @@ function placeLabel(el, x, y, text, right = false) {
   el.style.top = y + "px";
 }
 
-let lastLR = -1e9, lastVidTime = -1;
+let lastLR = -1e9, lastVidTime = -1, showLabels = true;
 function frame(now) {
   if (!running) return;
   requestAnimationFrame(frame);
   if (video.readyState < 2 || !video.videoWidth) return;
+  const tFrame = performance.now();
+  showLabels = now - lastLabels > 250;   // textes mis à jour 4 fois par seconde seulement
+  if (showLabels) lastLabels = now;
   ensureSize();
   counters.disp++;
   if (video.currentTime !== lastVidTime) { lastVidTime = video.currentTime; counters.cam++; }
@@ -231,8 +239,9 @@ function frame(now) {
     stats.disp = counters.disp / s; stats.cam = counters.cam / s; stats.lr = counters.lr / s;
     counters.disp = counters.cam = counters.lr = 0; counters.t = now;
   }
-  $("stats").textContent = `caméra ${vidW}×${vidH} ${stats.cam.toFixed(0)} FPS · affichage ${stats.disp.toFixed(0)} FPS`
-    + ` · WebGPU : ${navigator.gpu ? "oui" : "non"}`;
+  stats.frameMs = 0.9 * stats.frameMs + 0.1 * (performance.now() - tFrame);
+  if (showLabels) $("stats").textContent = `caméra ${vidW}×${vidH} ${stats.cam.toFixed(0)} FPS · affichage `
+    + `${stats.disp.toFixed(0)} FPS · boucle ${stats.frameMs.toFixed(1)} ms · WebGPU : ${navigator.gpu ? "oui" : "non"} · v3`;
 }
 
 // Déplacer la ligne du rideau au doigt
@@ -244,11 +253,15 @@ function onPointer(e) {
 canvas.addEventListener("pointerdown", onPointer);
 canvas.addEventListener("pointermove", onPointer);
 
+function measureBar() { barH = $("bar").getBoundingClientRect().height; }
+window.addEventListener("resize", () => setTimeout(measureBar, 100));
 function refreshButtons() {
   $("mode").textContent = ui.wipe ? "Rideau" : "3 vues";
   $("right").textContent = { x4: "×4", x2: "×2", orig: "Original" }[RIGHTS[ui.right]];
   $("right").style.display = ui.wipe ? "" : "none";
   $("zoom").textContent = `Zoom ${ZOOMS[ui.zoom]}×`;
+  lastLabels = 0;
+  requestAnimationFrame(measureBar);
 }
 $("mode").onclick = () => { ui.wipe = !ui.wipe; refreshButtons(); };
 $("right").onclick = () => { ui.right = (ui.right + 1) % RIGHTS.length; refreshButtons(); };
