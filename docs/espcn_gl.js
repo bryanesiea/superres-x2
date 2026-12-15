@@ -152,8 +152,10 @@ export class ESPCN {
     });
     const last = this.layers[this.layers.length - 1];
     this.outW = lrW * this.scale; this.outH = lrH * this.scale;
-    this.outTex = makeTex(gl, this.outW, this.outH, { filter: gl.LINEAR, internal: gl.RGBA8, type: gl.UNSIGNED_BYTE });
-    this.outFbo = makeFbo(gl, this.outTex);
+    // deux sorties en alternance : l'image précédente reste disponible pour l'interpolation temporelle
+    this.outTexs = [0, 1].map(() => makeTex(gl, this.outW, this.outH, { filter: gl.LINEAR, internal: gl.RGBA8, type: gl.UNSIGNED_BYTE }));
+    this.outFbos = this.outTexs.map((t) => makeFbo(gl, t));
+    this.cur = 0;
     this.shuf = compile(gl, shuffleShader(last.nOut));
     const u = (n) => gl.getUniformLocation(this.shuf, n);
     this.sloc = { lr: u("u_lr"), r: u("u_r"), lrSize: u("u_lrSize"), residual: u("u_residual"),
@@ -187,7 +189,8 @@ export class ESPCN {
     // PixelShuffle + résiduel -> texture de sortie (une fois par image)
     const last = this.layers[this.layers.length - 1], d = this.sloc;
     gl.useProgram(this.shuf);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.outFbo);
+    this.cur = 1 - this.cur;   // on écrit dans l'autre texture : la précédente est conservée
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.outFbos[this.cur]);
     gl.viewport(0, 0, this.outW, this.outH);
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, lrTex); gl.uniform1i(d.lr, 0);
     for (let g = 0; g < last.nOut; g++) {
@@ -199,11 +202,14 @@ export class ESPCN {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
+  get outTex() { return this.outTexs[this.cur]; }       // image SR la plus récente
+  get prevTex() { return this.outTexs[1 - this.cur]; }  // image SR précédente
+
   // Dessine la sortie SR (déjà calculée) dans le rectangle view = [x, y, w, h], origine en haut à gauche.
   draw(lrTex, view, canvasH, crop = [0, 0, 1, 1]) {
     const gl = this.gl, b = this.bloc;
     gl.useProgram(this.blit);
-    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.outTex); gl.uniform1i(b.img, 0);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.outTex); gl.uniform1i(b.img, 0);  // dernière image
     gl.uniform4f(b.view, ...view);
     gl.uniform1f(b.canvasH, canvasH);
     gl.uniform4f(b.crop, ...crop);

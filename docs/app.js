@@ -1,11 +1,19 @@
-// Démo super-résolution sur iPhone (Safari) : caméra -> dégradation volontaire -> ESPCN x2 / x4 sur GPU.
-// Semaine 1 : super-résolution spatiale. Le temporel (15 -> 30 -> 60 FPS) arrive ensuite.
-import { ESPCN, compile, makeTex, makeFbo } from "./espcn_gl.js?v=5";
+// Démo super-résolution spatio-temporelle sur iPhone (Safari, GPU via WebGL2).
+//   caméra 1080p -> image dégradée 480x270 à 15 FPS
+//   vue 1 : dégradé, 15 FPS
+//   vue 2 : SR spatiale x2 + temporelle x2 (30 FPS)
+//   vue 3 : SR spatiale x4 + temporelle x4 (60 FPS)
+// Semaine 2 : interpolation temporelle naïve (répétition / mélange) pour montrer les problèmes
+// de déplacement et d'occlusion, qui seront traités ensuite par un réseau d'interpolation.
+import { ESPCN, compile, makeTex, makeFbo } from "./espcn_gl.js?v=6";
 
 const LR_FPS = 15;   // cadence de la vidéo dégradée
 const DOWN = 4;      // facteur de dégradation spatiale (1080p -> 480x270)
 const ZOOMS = [1, 2, 4];
-const RIGHTS = ["x4", "x2", "orig"];   // ce qui est affiché à droite de la ligne (mode rideau)
+const RIGHTS = ["x4", "x2", "orig"];          // ce qui est affiché à droite de la ligne (mode rideau)
+const METHODS = ["blend", "repeat"];          // interpolation temporelle
+const METHOD_NAMES = { blend: "Mélange", repeat: "Répétition" };
+const TFACTOR = { lr: 1, x2: 2, x4: 4 };      // images affichées par image dégradée
 // Options de diagnostic dans l'adresse : ?sr=0 (sans réseau), ?up=0 (caméra figée), ?cap=720 (capture 720p)
 const Q = new URLSearchParams(location.search);
 const OPT = { sr: Q.get("sr") !== "0", up: Q.get("up") !== "0", cap: Q.get("cap") === "720" ? 720 : 1080 };
@@ -17,12 +25,11 @@ const video = $("v");
 let gl, nets = {}, models = {}, progs = {}, tex = {}, fbo = {};
 let lrW = 0, lrH = 0, vidW = 0, vidH = 0;
 let running = false;
-const ui = { wipe: true, split: 0.5, zoom: 0, right: 0 };
-const stats = { disp: 0, cam: 0, lr: 0, ms2: 0, ms4: 0, frameMs: 0, upMs: 0, camReal: 0 };
-let uploaded = false, rvfcCount = 0;
-let nLR = 0, barH = 0, lastLabels = 0;
-const counters = { disp: 0, cam: 0, lr: 0, t: performance.now() };
-let curViews = null;
+const ui = { wipe: false, split: 0.5, zoom: 0, right: 0, method: 0 };
+const stats = { disp: 0, cam: 0, lr: 0, ms2: 0, ms4: 0, frameMs: 0, upMs: 0, camReal: 0, vfps: { lr: 0, x2: 0, x4: 0 } };
+let uploaded = false, rvfcCount = 0, lrCur = 0, nLR = 0, barH = 0, lastLabels = 0, curViews = null;
+const counters = { disp: 0, cam: 0, lr: 0, t: performance.now(), views: { lr: 0, x2: 0, x4: 0 } };
+const lastShown = { lr: "", x2: "", x4: "" };   // pour compter les images réellement différentes par vue
 
 const DOWN_FS = `#version 300 es
 precision highp float;
@@ -39,20 +46,21 @@ void main(){
   o = vec4(acc / float(n * n), 1.0);         // moyenne = réduction "par zones"
 }`;
 
-const VIEW_FS = `#version 300 es
+// Affiche le mélange de deux images : (1 - t) * A + t * B. t = 0 -> image A seule.
+const MIX_FS = `#version 300 es
 precision highp float;
-uniform sampler2D u_img; uniform vec2 u_size; uniform vec4 u_view; uniform float u_canvasH;
-uniform int u_nearest; uniform vec4 u_crop;
+uniform sampler2D u_a; uniform sampler2D u_b; uniform float u_t;
+uniform vec2 u_size; uniform vec4 u_view; uniform float u_canvasH; uniform int u_nearest; uniform vec4 u_crop;
 out vec4 o;
+vec3 fetch(sampler2D s, vec2 f){
+  if (u_nearest == 1) return texelFetch(s, clamp(ivec2(f * u_size), ivec2(0), ivec2(u_size) - 1), 0).rgb;
+  return texture(s, f).rgb;
+}
 void main(){
   vec2 f = vec2(gl_FragCoord.x - u_view.x, (u_canvasH - gl_FragCoord.y) - u_view.y) / u_view.zw;
   f = u_crop.xy + f * u_crop.zw;
-  if (u_nearest == 1) {
-    ivec2 X = clamp(ivec2(f * u_size), ivec2(0), ivec2(u_size) - 1);
-    o = vec4(texelFetch(u_img, X, 0).rgb, 1.0);
-  } else {
-    o = vec4(texture(u_img, f).rgb, 1.0);
-  }
+  vec3 a = fetch(u_a, f);
+  o = vec4(u_t > 0.0 ? mix(a, fetch(u_b, f), u_t) : a, 1.0);
 }`;
 
 function setStatus(msg, err = false) {
@@ -74,7 +82,10 @@ function initGL() {
   if (!gl.getExtension("EXT_color_buffer_float") && !gl.getExtension("EXT_color_buffer_half_float"))
     throw new Error("Textures flottantes non supportées (EXT_color_buffer_float)");
   progs.down = compile(gl, DOWN_FS);
-  progs.view = compile(gl, VIEW_FS);
+  progs.mix = compile(gl, MIX_FS);
+  const u = (n) => gl.getUniformLocation(progs.mix, n);
+  progs.mixLoc = { a: u("u_a"), b: u("u_b"), t: u("u_t"), size: u("u_size"), view: u("u_view"),
+    canvasH: u("u_canvasH"), nearest: u("u_nearest"), crop: u("u_crop") };
   tex.vid = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, tex.vid);
   for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR],
@@ -88,10 +99,12 @@ function ensureSize() {
   if (video.videoWidth === vidW && video.videoHeight === vidH) return;
   vidW = video.videoWidth; vidH = video.videoHeight;
   lrW = Math.floor(vidW / DOWN); lrH = Math.floor(vidH / DOWN);
-  tex.lr = makeTex(gl, lrW, lrH, { filter: gl.LINEAR });
-  fbo.lr = makeFbo(gl, tex.lr);
+  // deux images dégradées en alternance : la précédente sert à l'interpolation
+  tex.lr = [0, 1].map(() => makeTex(gl, lrW, lrH, { filter: gl.LINEAR }));
+  fbo.lr = tex.lr.map((t) => makeFbo(gl, t));
   nets[2] = new ESPCN(gl, models[2], lrW, lrH);
   nets[4] = new ESPCN(gl, models[4], lrW, lrH);
+  nLR = 0;
 }
 
 function gpuSync() {  // force la fin des calculs GPU pour mesurer le temps réel
@@ -100,10 +113,11 @@ function gpuSync() {  // force la fin des calculs GPU pour mesurer le temps rée
   gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
 }
 
+// Nouvelle image dégradée (15 fois par seconde) + super-résolution x2 et x4.
 function processLR() {
-  const measure = (nLR++ % MEASURE_EVERY) === 0;
+  const measure = (nLR % MEASURE_EVERY) === 0;
+  nLR++;
   if (OPT.up || !uploaded) {
-    // copie de l'image caméra vers le GPU (mesurée 1 fois par seconde)
     if (measure) gpuSync();
     const tu = performance.now();
     gl.bindTexture(gl.TEXTURE_2D, tex.vid);
@@ -111,24 +125,23 @@ function processLR() {
     if (measure) { gpuSync(); const d = performance.now() - tu; stats.upMs = stats.upMs ? 0.7 * stats.upMs + 0.3 * d : d; }
     uploaded = true;
   }
-  // 1) dégradation volontaire : 1080p -> 480x270
+  lrCur = 1 - lrCur;   // l'image dégradée précédente est conservée
   gl.useProgram(progs.down);
-  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo.lr);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo.lr[lrCur]);
   gl.viewport(0, 0, lrW, lrH);
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex.vid);
   gl.uniform1i(gl.getUniformLocation(progs.down, "u_vid"), 0);
   gl.uniform2f(gl.getUniformLocation(progs.down, "u_vidSize"), vidW, vidH);
   gl.uniform2f(gl.getUniformLocation(progs.down, "u_lrSize"), lrW, lrH);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
-  // 2) super-résolution x2 et x4. Le temps GPU n'est mesuré qu'une fois par seconde :
-  //    chaque mesure force le GPU à finir, ce qui ralentirait toute la boucle.
   if (!OPT.sr) return;
-  if (!measure) { nets[2].run(tex.lr); nets[4].run(tex.lr); return; }
+  const lr = tex.lr[lrCur];
+  if (!measure) { nets[2].run(lr); nets[4].run(lr); return; }
   gpuSync();
   const t = performance.now();
-  nets[2].run(tex.lr); gpuSync();
+  nets[2].run(lr); gpuSync();
   const t2 = performance.now();
-  nets[4].run(tex.lr); gpuSync();
+  nets[4].run(lr); gpuSync();
   const t4 = performance.now();
   stats.ms2 = stats.ms2 ? 0.7 * stats.ms2 + 0.3 * (t2 - t) : t2 - t;
   stats.ms4 = stats.ms4 ? 0.7 * stats.ms4 + 0.3 * (t4 - t2) : t4 - t2;
@@ -143,7 +156,7 @@ function layout() {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);  // rendu en x2 max : 2x moins de pixels qu'en x3
   const cw = Math.round(canvas.clientWidth * dpr), chTot = Math.round(canvas.clientHeight * dpr);
   if (canvas.width !== cw || canvas.height !== chTot) { canvas.width = cw; canvas.height = chTot; }
-  const ch = chTot - Math.round(barH * dpr);  // hauteur de la barre mesurée hors de la boucle  // zone utile au-dessus de la barre de boutons
+  const ch = chTot - Math.round(barH * dpr);  // zone utile au-dessus de la barre de boutons
   const a = vidW / vidH, gap = 6 * dpr;
   if (ui.wipe) {
     const [w, h] = fit(cw, ch, a);
@@ -162,34 +175,51 @@ function layout() {
 }
 
 function cropRect() {  // zoom numérique centré
-  const z = ZOOMS[ui.zoom], s = 1 / z;
+  const s = 1 / ZOOMS[ui.zoom];
   return [(1 - s) / 2, (1 - s) / 2, s, s];
 }
 
-function drawView(img, size, view, canvasH, nearest, crop) {
-  gl.useProgram(progs.view);
-  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, img);
-  gl.uniform1i(gl.getUniformLocation(progs.view, "u_img"), 0);
-  gl.uniform2f(gl.getUniformLocation(progs.view, "u_size"), size[0], size[1]);
-  gl.uniform4f(gl.getUniformLocation(progs.view, "u_view"), ...view);
-  gl.uniform1f(gl.getUniformLocation(progs.view, "u_canvasH"), canvasH);
-  gl.uniform1i(gl.getUniformLocation(progs.view, "u_nearest"), nearest ? 1 : 0);
-  gl.uniform4f(gl.getUniformLocation(progs.view, "u_crop"), ...crop);
+function drawMix(a, b, t, size, view, canvasH, nearest, crop) {
+  const L = progs.mixLoc;
+  gl.useProgram(progs.mix);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, a); gl.uniform1i(L.a, 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, b); gl.uniform1i(L.b, 1);
+  gl.uniform1f(L.t, t);
+  gl.uniform2f(L.size, size[0], size[1]);
+  gl.uniform4f(L.view, ...view);
+  gl.uniform1f(L.canvasH, canvasH);
+  gl.uniform1i(L.nearest, nearest ? 1 : 0);
+  gl.uniform4f(L.crop, ...crop);
   gl.viewport(view[0], canvasH - view[1] - view[3], view[2], view[3]);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 }
 
-function drawContent(kind, view, ch, crop) {
-  if (kind === "lr") drawView(tex.lr, [lrW, lrH], view, ch, true, crop);
-  else if (kind === "x2") nets[2].draw(tex.lr, view, ch, crop);
-  else if (kind === "x4") nets[4].draw(tex.lr, view, ch, crop);
-  else drawView(tex.vid, [vidW, vidH], view, ch, false, crop);
+// Position temporelle de l'image affichée pour une vue : t dans [0, 1) entre l'image précédente
+// et l'image actuelle, arrondi à la cadence de la vue (x2 : 0 ou 0,5 ; x4 : 0, 0,25, 0,5, 0,75).
+function viewTime(kind, phase) {
+  const k = TFACTOR[kind] || 1;
+  return Math.min(Math.floor(phase * k), k - 1) / k;
+}
+
+function drawContent(kind, view, ch, crop, phase) {
+  if (kind === "orig") { drawMix(tex.vid, tex.vid, 0, [vidW, vidH], view, ch, false, crop); return; }
+  const tq = viewTime(kind, phase);
+  const t = METHODS[ui.method] === "repeat" ? 0 : tq;   // répétition : on garde l'image précédente
+  const key = `${nLR}:${t}`;                            // image réellement différente ?
+  if (lastShown[kind] !== key) { lastShown[kind] = key; counters.views[kind]++; }
+  // L'interpolation va de l'image précédente (t = 0) à l'image actuelle (t = 1) : une image de retard.
+  if (kind === "lr") drawMix(tex.lr[1 - lrCur], tex.lr[1 - lrCur], 0, [lrW, lrH], view, ch, true, crop);
+  else {
+    const n = nets[kind === "x2" ? 2 : 4];
+    drawMix(n.prevTex, n.outTex, t, [n.outW, n.outH], view, ch, false, crop);
+  }
 }
 
 function labelFor(kind) {
-  if (kind === "lr") return `Dégradé ${lrW}×${lrH} · ${stats.lr.toFixed(0)} FPS`;
-  if (kind === "x2") return `SR ×2 ${lrW * 2}×${lrH * 2} · ${stats.ms2.toFixed(1)} ms`;
-  if (kind === "x4") return `SR ×4 ${lrW * 4}×${lrH * 4} · ${stats.ms4.toFixed(1)} ms`;
+  const m = METHOD_NAMES[METHODS[ui.method]];
+  if (kind === "lr") return `Dégradé ${lrW}×${lrH} · ${stats.vfps.lr.toFixed(0)} FPS`;
+  if (kind === "x2") return `×2 ${lrW * 2}×${lrH * 2} · ${stats.vfps.x2.toFixed(0)} FPS · ${m} · SR ${stats.ms2.toFixed(1)} ms`;
+  if (kind === "x4") return `×4 ${lrW * 4}×${lrH * 4} · ${stats.vfps.x4.toFixed(0)} FPS · ${m} · SR ${stats.ms4.toFixed(1)} ms`;
   return `Original ${vidW}×${vidH}`;
 }
 
@@ -213,11 +243,14 @@ function frame(now) {
   ensureSize();
   counters.disp++;
   if (video.currentTime !== lastVidTime) { lastVidTime = video.currentTime; counters.cam++; }
-  if (now - lastLR >= 1000 / LR_FPS - 2) {   // nouvelle image dégradée 15 fois par seconde
-    lastLR = now;
+  const period = 1000 / LR_FPS;
+  if (now - lastLR >= period - 2) {   // nouvelle image dégradée 15 fois par seconde
+    lastLR = now - lastLR < 2 * period ? lastLR + period : now;  // cadence régulière
     processLR();
     counters.lr++;
   }
+  if (nLR < 2) return;  // il faut deux images pour interpoler
+  const phase = Math.min(Math.max((now - lastLR) / period, 0), 0.999);  // position entre 2 images dégradées
   const { views, ch, dpr } = layout();
   curViews = { views, dpr };
   const crop = cropRect();
@@ -231,17 +264,17 @@ function frame(now) {
     const yGL = ch - v[1] - v[3];
     gl.enable(gl.SCISSOR_TEST);
     gl.scissor(v[0], yGL, x - v[0], v[3]);            // gauche : dégradé
-    drawContent("lr", v, ch, crop);
+    drawContent("lr", v, ch, crop, phase);
     gl.scissor(x, yGL, v[0] + v[2] - x, v[3]);        // droite : SR ou original
-    drawContent(right, v, ch, crop);
+    drawContent(right, v, ch, crop, phase);
     gl.scissor(x - Math.round(dpr), yGL, Math.max(2, Math.round(2 * dpr)), v[3]);  // ligne blanche
     gl.clearColor(1, 1, 1, 1); gl.clear(gl.COLOR_BUFFER_BIT);
     gl.disable(gl.SCISSOR_TEST);
     placeLabel($("l0"), v[0] / dpr + 8, v[1] / dpr + 8, labelFor("lr"));
     placeLabel($("l1"), (canvas.width - v[0] - v[2]) / dpr + 8, v[1] / dpr + 8, labelFor(right), true);
-    $("l2").style.display = "none";
+    if (showLabels) $("l2").style.display = "none";
   } else {
-    ["lr", "x2", "x4"].forEach((k, i) => drawContent(k, views[i], ch, crop));
+    ["lr", "x2", "x4"].forEach((k, i) => drawContent(k, views[i], ch, crop, phase));
     ["l0", "l1", "l2"].forEach((id, i) =>
       placeLabel($(id), views[i][0] / dpr + 6, views[i][1] / dpr + 6, labelFor(["lr", "x2", "x4"][i])));
   }
@@ -250,13 +283,13 @@ function frame(now) {
     const s = (now - counters.t) / 1000;
     stats.disp = counters.disp / s; stats.cam = counters.cam / s; stats.lr = counters.lr / s;
     stats.camReal = rvfcCount / s; rvfcCount = 0;
+    for (const k of ["lr", "x2", "x4"]) { stats.vfps[k] = counters.views[k] / s; counters.views[k] = 0; }
     counters.disp = counters.cam = counters.lr = 0; counters.t = now;
   }
   stats.frameMs = 0.9 * stats.frameMs + 0.1 * (performance.now() - tFrame);
-  if (showLabels) $("stats").textContent = `caméra ${vidW}×${vidH} ${stats.cam.toFixed(0)} FPS · affichage `
-    + `${stats.disp.toFixed(0)} FPS (caméra réelle ${stats.camReal.toFixed(0)}) · boucle ${stats.frameMs.toFixed(1)} ms`
-    + ` · copie caméra→GPU ${stats.upMs.toFixed(1)} ms · WebGPU : ${navigator.gpu ? "oui" : "non"}`
-    + ` · v5${OPT.sr ? "" : " sr=0"}${OPT.up ? "" : " up=0"}${OPT.cap === 720 ? " cap=720" : ""}`;
+  if (showLabels) $("stats").textContent = `caméra ${vidW}×${vidH} · écran ${stats.disp.toFixed(0)} FPS`
+    + ` (caméra réelle ${stats.camReal.toFixed(0)}) · boucle ${stats.frameMs.toFixed(1)} ms`
+    + ` · copie ${stats.upMs.toFixed(1)} ms · v6${OPT.sr ? "" : " sr=0"}${OPT.up ? "" : " up=0"}${OPT.cap === 720 ? " cap=720" : ""}`;
 }
 
 // Déplacer la ligne du rideau au doigt
@@ -275,12 +308,25 @@ function refreshButtons() {
   $("right").textContent = { x4: "×4", x2: "×2", orig: "Original" }[RIGHTS[ui.right]];
   $("right").style.display = ui.wipe ? "" : "none";
   $("zoom").textContent = `Zoom ${ZOOMS[ui.zoom]}×`;
+  $("method").textContent = METHOD_NAMES[METHODS[ui.method]];
   lastLabels = 0;
   requestAnimationFrame(measureBar);
 }
 $("mode").onclick = () => { ui.wipe = !ui.wipe; refreshButtons(); };
 $("right").onclick = () => { ui.right = (ui.right + 1) % RIGHTS.length; refreshButtons(); };
 $("zoom").onclick = () => { ui.zoom = (ui.zoom + 1) % ZOOMS.length; refreshButtons(); };
+$("method").onclick = () => { ui.method = (ui.method + 1) % METHODS.length; refreshButtons(); };
+
+// Fréquence de l'écran avant la caméra (diagnostic : Safari limite parfois à 30 Hz)
+(function measureScreen() {
+  let n = 0; const t0 = performance.now();
+  const tick = (t) => {
+    n++;
+    if (t - t0 < 1000) requestAnimationFrame(tick);
+    else $("hz").textContent = `Écran : ${Math.round(n * 1000 / (t - t0))} images/s disponibles`;
+  };
+  requestAnimationFrame(tick);
+})();
 
 async function start() {
   try {

@@ -25,7 +25,7 @@
     justify-content: center;
     padding: 8px 10px calc(8px + env(safe-area-inset-bottom)); background: rgba(0,0,0,.65); }
   #stats { flex: 1 1 100%; font-size: 11px; color: #bbb; font-variant-numeric: tabular-nums; }
-  #bar button { padding: 10px 14px; background: #333; flex: 1; max-width: 140px; }
+  #bar button { padding: 10px 10px; background: #333; flex: 1; max-width: 140px; font-size: 13px; }
   #c { touch-action: none; }
   #bar button.on { background: #2f6fed; }
 </style>
@@ -37,9 +37,11 @@
 <div id="intro">
   <h1>Super-résolution en temps réel</h1>
   <p>Glisse le doigt sur l'image pour déplacer la ligne : à gauche l'image dégradée, à droite la reconstruction.</p>
-  <p>La caméra filme en 1080p, l'image est volontairement dégradée (4× moins de pixels, 15 images/s),
-     puis reconstruite par le réseau ESPCN en ×2 et ×4, directement sur le GPU du téléphone.</p>
+  <p>La caméra filme en 1080p, l'image est volontairement dégradée (4× moins de pixels en largeur
+     et en hauteur, 15 images/s), puis reconstruite sur le GPU du téléphone : ×2 à 30 images/s et ×4 à 60 images/s
+     (super-résolution + interpolation des images intermédiaires).</p>
   <button id="start">Démarrer la caméra</button>
+  <div id="hz" style="color:#888;font-size:12px"></div>
   <div id="status"></div>
 </div>
 
@@ -51,10 +53,11 @@
     <div id="stats"></div>
     <button id="mode">Rideau</button>
     <button id="right">×4</button>
+    <button id="method">Mélange</button>
     <button id="zoom">Zoom 1×</button>
   </div>
 </div>
 
-<script type="module" src="app.js?v=5"></script>
+<script type="module" src="app.js?v=6"></script>
 </body>
 </html>
