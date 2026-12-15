@@ -5,7 +5,7 @@
 //   vue 3 : SR spatiale x4 + temporelle x4 (60 FPS)
 // Semaine 2 : interpolation temporelle naïve (répétition / mélange) pour montrer les problèmes
 // de déplacement et d'occlusion, qui seront traités ensuite par un réseau d'interpolation.
-import { ESPCN, compile, makeTex, makeFbo } from "./espcn_gl.js?v=8";
+import { ESPCN, compile, makeTex, makeFbo } from "./espcn_gl.js?v=9";
 
 const LR_FPS = 15;   // cadence de la vidéo dégradée
 const DOWN = 4;      // facteur de dégradation spatiale (1080p -> 480x270)
@@ -267,19 +267,23 @@ function placeLabel(el, x, y, text, right = false) {
   el.style.top = y + "px";
 }
 
-let lastLR = -1e9, lastVidTime = -1, showLabels = true;
+let lastLR = -1e9, lastVidTime = -1, showLabels = true, lastFrame = 0, dtFrame = 1000 / 60;
 function frame(now) {
   if (!running) return;
   requestAnimationFrame(frame);
   if (video.readyState < 2 || !video.videoWidth) return;
   const tFrame = performance.now();
+  if (lastFrame) dtFrame = 0.9 * dtFrame + 0.1 * Math.min(now - lastFrame, 100);  // durée d'une image d'écran
+  lastFrame = now;
   showLabels = now - lastLabels > 250;   // textes mis à jour 4 fois par seconde seulement
   if (showLabels) lastLabels = now;
   ensureSize();
   counters.disp++;
   if (video.currentTime !== lastVidTime) { lastVidTime = video.currentTime; counters.cam++; }
   const period = 1000 / LR_FPS;
-  if (!queue.length && now - lastLR >= period - 2) {   // nouvelle image dégradée 15 fois par seconde
+  // Nouvelle image dégradée 15 fois par seconde. On la lance dès que l'échéance tombe dans la
+  // demi-image d'écran à venir : sinon, à 48 Hz par ex., on attendrait un affichage de trop (12 FPS).
+  if (!queue.length && now - lastLR >= period - dtFrame / 2) {
     lastLR = now - lastLR < 2 * period ? lastLR + period : now;  // cadence régulière
     startPipeline();
   }
@@ -325,7 +329,7 @@ function frame(now) {
   stats.frameMs = 0.9 * stats.frameMs + 0.1 * (performance.now() - tFrame);
   if (showLabels) $("stats").textContent = `caméra ${vidW}×${vidH} · écran ${stats.disp.toFixed(0)} FPS`
     + ` (caméra réelle ${stats.camReal.toFixed(0)}) · boucle ${stats.frameMs.toFixed(1)} ms`
-    + ` · copie ${stats.upMs.toFixed(1)} ms · v8${SPREAD !== 3 ? " tpf=" + SPREAD : ""}${MEASURE ? "" : " m=0"}${OPT.sr ? "" : " sr=0"}${OPT.up ? "" : " up=0"}${OPT.cap === 720 ? " cap=720" : ""}`;
+    + ` · copie ${stats.upMs.toFixed(1)} ms · v9${SPREAD !== 3 ? " tpf=" + SPREAD : ""}${MEASURE ? "" : " m=0"}${OPT.sr ? "" : " sr=0"}${OPT.up ? "" : " up=0"}${OPT.cap === 720 ? " cap=720" : ""}`;
 }
 
 // Déplacer la ligne du rideau au doigt
