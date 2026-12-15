@@ -5,7 +5,7 @@
 //   vue 3 : SR spatiale x4 + temporelle x4 (60 FPS)
 // Semaine 2 : interpolation temporelle naïve (répétition / mélange) pour montrer les problèmes
 // de déplacement et d'occlusion, qui seront traités ensuite par un réseau d'interpolation.
-import { ESPCN, compile, makeTex, makeFbo } from "./espcn_gl.js?v=7";
+import { ESPCN, compile, makeTex, makeFbo } from "./espcn_gl.js?v=8";
 
 const LR_FPS = 15;   // cadence de la vidéo dégradée
 const DOWN = 4;      // facteur de dégradation spatiale (1080p -> 480x270)
@@ -18,9 +18,10 @@ const TFACTOR = { lr: 1, x2: 2, x4: 4 };      // images affichées par image dé
 const Q = new URLSearchParams(location.search);
 const OPT = { sr: Q.get("sr") !== "0", up: Q.get("up") !== "0", cap: Q.get("cap") === "720" ? 720 : 1080 };
 const MEASURE_EVERY = 60;  // mesure des temps GPU toutes les 60 images dégradées (~4 s) : une mesure bloque le GPU
-// Étapes de calcul GPU par image d'écran : le travail d'une image dégradée (copie caméra + SR x2 + SR x4,
-// 9 étapes) est étalé sur ~3 images d'écran pour ne jamais dépasser le budget de 16,7 ms (60 Hz).
-const TPF = Math.max(1, parseInt(Q.get("tpf") || "3", 10));
+// Le travail d'une image dégradée (copie caméra + SR x2 + SR x4, ~70 passes GPU) est réparti à coût égal
+// sur SPREAD images d'écran (sur les 4 disponibles à 60 Hz) pour ne jamais dépasser 16,7 ms par image.
+const SPREAD = Math.max(1, parseInt(Q.get("tpf") || "3", 10));
+const MEASURE = Q.get("m") !== "0";   // ?m=0 : pas de mesure des temps GPU (démo sans à-coups)
 
 const $ = (id) => document.getElementById(id);
 const canvas = $("c");
@@ -31,7 +32,7 @@ let running = false;
 const ui = { wipe: false, split: 0.5, zoom: 0, right: 0, method: 0 };
 const stats = { disp: 0, cam: 0, lr: 0, ms2: 0, ms4: 0, frameMs: 0, upMs: 0, camReal: 0, vfps: { lr: 0, x2: 0, x4: 0 } };
 let uploaded = false, rvfcCount = 0, nLR = 0, nStart = 0, barH = 0, lastLabels = 0, curViews = null;
-let lrIdx = { prev: 0, cur: 1, work: 2 }, queue = [], pairStart = 0;
+let lrIdx = { prev: 0, cur: 1, work: 2 }, queue = [], pairStart = 0, budget = 0;
 const counters = { disp: 0, cam: 0, lr: 0, t: performance.now(), views: { lr: 0, x2: 0, x4: 0 } };
 const lastShown = { lr: "", x2: "", x4: "" };   // pour compter les images réellement différentes par vue
 
@@ -148,16 +149,16 @@ function commitAll() {
 // Prépare le travail d'une nouvelle image dégradée (15 fois par seconde).
 function startPipeline() {
   const w = lrIdx.work, lr = tex.lr[w];
-  const measure = (nStart++ % MEASURE_EVERY) === 0;
+  const measure = MEASURE && (nStart++ % MEASURE_EVERY) === 0;
   if (measure && OPT.sr) {
     // de temps en temps : tout d'un coup, avec mesure des temps GPU réels
     uploadDown(w, true);
     gpuSync();
     const t = performance.now();
-    for (const f of nets[2].tasks(lr)) f();
+    for (const f of nets[2].tasks(lr)) f.fn();
     gpuSync();
     const t2 = performance.now();
-    for (const f of nets[4].tasks(lr)) f();
+    for (const f of nets[4].tasks(lr)) f.fn();
     gpuSync();
     const t4 = performance.now();
     stats.ms2 = stats.ms2 ? 0.7 * stats.ms2 + 0.3 * (t2 - t) : t2 - t;
@@ -165,16 +166,20 @@ function startPipeline() {
     commitAll();
     return;
   }
-  queue = [() => uploadDown(w)];
+  queue = [{ fn: () => uploadDown(w), w: 8 * vidW * vidH / 16 }];   // coût estimé de la copie + réduction
   if (OPT.sr) queue.push(...nets[2].tasks(lr), ...nets[4].tasks(lr));
-  queue.push(commitAll);
+  budget = queue.reduce((a, t) => a + t.w, 0) / SPREAD;   // même quantité de travail par image d'écran
+  queue.push({ fn: commitAll, w: 0 });
 }
 
-// Exécute au plus TPF étapes GPU pendant cette image d'écran.
+// Exécute des passes GPU jusqu'à la part de travail prévue pour cette image d'écran.
 function runQueue() {
-  let n = 0;
-  while (queue.length && n < TPF) { queue.shift()(); n++; }
-  if (queue.length === 1 && queue[0] === commitAll) queue.shift()();   // le commit ne coûte rien
+  let spent = 0;
+  while (queue.length && (spent === 0 || spent + queue[0].w <= budget * 1.05)) {
+    const t = queue.shift(); t.fn(); spent += t.w;
+    if (t.w === 0) break;
+  }
+  if (queue.length === 1 && queue[0].w === 0) queue.shift().fn();   // le commit ne coûte rien
 }
 
 function fit(cw, ch, a) {  // plus grand rectangle de ratio a dans cw x ch
@@ -320,7 +325,7 @@ function frame(now) {
   stats.frameMs = 0.9 * stats.frameMs + 0.1 * (performance.now() - tFrame);
   if (showLabels) $("stats").textContent = `caméra ${vidW}×${vidH} · écran ${stats.disp.toFixed(0)} FPS`
     + ` (caméra réelle ${stats.camReal.toFixed(0)}) · boucle ${stats.frameMs.toFixed(1)} ms`
-    + ` · copie ${stats.upMs.toFixed(1)} ms · v7${TPF !== 3 ? " tpf=" + TPF : ""}${OPT.sr ? "" : " sr=0"}${OPT.up ? "" : " up=0"}${OPT.cap === 720 ? " cap=720" : ""}`;
+    + ` · copie ${stats.upMs.toFixed(1)} ms · v8${SPREAD !== 3 ? " tpf=" + SPREAD : ""}${MEASURE ? "" : " m=0"}${OPT.sr ? "" : " sr=0"}${OPT.up ? "" : " up=0"}${OPT.cap === 720 ? " cap=720" : ""}`;
 }
 
 // Déplacer la ligne du rideau au doigt
@@ -335,11 +340,12 @@ canvas.addEventListener("pointermove", onPointer);
 function measureBar() { barH = $("bar").getBoundingClientRect().height; }
 window.addEventListener("resize", () => setTimeout(measureBar, 100));
 function refreshButtons() {
-  $("mode").textContent = ui.wipe ? "Rideau" : "3 vues";
-  $("right").textContent = { x4: "×4", x2: "×2", orig: "Original" }[RIGHTS[ui.right]];
+  // chaque bouton affiche l'état ACTUEL (pas l'action) : on appuie pour passer au suivant
+  $("mode").textContent = ui.wipe ? "Vue : rideau" : "Vue : 3 vues";
+  $("right").textContent = "Droite : " + { x4: "×4", x2: "×2", orig: "original" }[RIGHTS[ui.right]];
   $("right").style.display = ui.wipe ? "" : "none";
-  $("zoom").textContent = `Zoom ${ZOOMS[ui.zoom]}×`;
-  $("method").textContent = METHOD_NAMES[METHODS[ui.method]];
+  $("zoom").textContent = `Zoom : ${ZOOMS[ui.zoom]}×`;
+  $("method").textContent = "Méthode : " + METHOD_NAMES[METHODS[ui.method]].toLowerCase();
   lastLabels = 0;
   requestAnimationFrame(measureBar);
 }

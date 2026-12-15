@@ -166,8 +166,9 @@ export class ESPCN {
     this.bloc = { img: b("u_img"), view: b("u_view"), canvasH: b("u_canvasH"), crop: b("u_crop") };
   }
 
-  // Une couche de convolution (i = 0, 1, 2). lrTex : texture RGBA16F, RGB dans [0,1], ligne 0 = haut.
-  runLayer(i, lrTex) {
+  // Une passe de convolution : couche i, groupe de sortie og (4 canaux).
+  // lrTex : texture RGBA16F, RGB dans [0,1], ligne 0 = haut.
+  runPass(i, og, lrTex) {
     const gl = this.gl, L = this.layers[i];
     const inputs = i === 0 ? [lrTex] : this.layers[i - 1].out;
     gl.viewport(0, 0, this.W, this.H);
@@ -178,12 +179,10 @@ export class ESPCN {
       gl.bindTexture(gl.TEXTURE_2D, inputs[g]);
       gl.uniform1i(L.loc.ins[g], g);
     }
-    for (let og = 0; og < L.nOut; og++) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, L.fbo[og]);
-      gl.uniformMatrix4fv(L.loc.w, false, L.groups[og].m);
-      gl.uniform4fv(L.loc.b, L.groups[og].b);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, L.fbo[og]);
+    gl.uniformMatrix4fv(L.loc.w, false, L.groups[og].m);
+    gl.uniform4fv(L.loc.b, L.groups[og].b);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
   // PixelShuffle + résiduel -> texture "en cours" (pas encore affichée)
@@ -202,9 +201,17 @@ export class ESPCN {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
-  // Liste des étapes du réseau, pour les répartir sur plusieurs images d'écran.
+  // Liste des passes du réseau avec leur coût estimé (lectures de texture par pixel x pixels),
+  // pour répartir le calcul équitablement sur plusieurs images d'écran.
   tasks(lrTex) {
-    return [...this.layers.map((_, i) => () => this.runLayer(i, lrTex)), () => this.runShuffle(lrTex)];
+    const out = [], px = this.W * this.H;
+    this.layers.forEach((L, i) => {
+      for (let og = 0; og < L.nOut; og++)
+        out.push({ fn: () => this.runPass(i, og, lrTex), w: L.nIn * L.k * L.k * px });
+    });
+    const last = this.layers[this.layers.length - 1];
+    out.push({ fn: () => this.runShuffle(lrTex), w: 4 * this.outW * this.outH });
+    return out;
   }
 
   // Rend visible l'image calculée : en cours -> actuelle -> précédente.
@@ -215,7 +222,7 @@ export class ESPCN {
 
   // Tout le réseau d'un coup (tests, mesures).
   run(lrTex) {
-    for (const t of this.tasks(lrTex)) t();
+    for (const t of this.tasks(lrTex)) t.fn();
     this.commit();
   }
 
