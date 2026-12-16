@@ -58,6 +58,14 @@
   </div>
 </div>
 
-<script type="module" src="app.js?v=10"></script>
+<script type="module">
+  // Moteur : WebGPU si disponible (plus rapide, caméra sans copie), sinon WebGL. ?gl=1 force WebGL.
+  const q = new URLSearchParams(location.search);
+  let gpu = false;
+  if (navigator.gpu && q.get("gl") !== "1") {
+    try { gpu = !!(await navigator.gpu.requestAdapter()); } catch (e) { gpu = false; }
+  }
+  await import(gpu ? "./app_wgpu.js?v=11" : "./app.js?v=11");
+</script>
 </body>
 </html>

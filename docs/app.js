@@ -5,7 +5,7 @@
 //   vue 3 : SR spatiale x4 + temporelle x4 (60 FPS)
 // Semaine 2 : interpolation temporelle naïve (répétition / mélange) pour montrer les problèmes
 // de déplacement et d'occlusion, qui seront traités ensuite par un réseau d'interpolation.
-import { ESPCN, compile, makeTex, makeFbo } from "./espcn_gl.js?v=10";
+import { ESPCN, compile, makeTex, makeFbo } from "./espcn_gl.js?v=11";
 
 const LR_FPS = 15;   // cadence de la vidéo dégradée
 const DOWN = 4;      // facteur de dégradation spatiale (1080p -> 480x270)
@@ -333,7 +333,7 @@ function frame(now) {
   stats.frameMs = 0.9 * stats.frameMs + 0.1 * (performance.now() - tFrame);
   if (showLabels) $("stats").textContent = `caméra ${vidW}×${vidH} · écran ${stats.disp.toFixed(0)} FPS`
     + ` (caméra réelle ${stats.camReal.toFixed(0)}) · boucle ${stats.frameMs.toFixed(1)} ms`
-    + ` · copie ${stats.upMs.toFixed(1)} ms · v10${SPREAD !== 3 ? " tpf=" + SPREAD : ""}${MEASURE ? "" : " m=0"}${OPT.sr ? "" : " sr=0"}${OPT.up ? "" : " up=0"}${OPT.cap === 720 ? " cap=720" : ""}`;
+    + ` · copie ${stats.upMs.toFixed(1)} ms · WebGL v11${SPREAD !== 3 ? " tpf=" + SPREAD : ""}${MEASURE ? "" : " m=0"}${OPT.sr ? "" : " sr=0"}${OPT.up ? "" : " up=0"}${OPT.cap === 720 ? " cap=720" : ""}`;
 }
 
 // Déplacer la ligne du rideau au doigt
