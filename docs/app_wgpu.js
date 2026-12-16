@@ -1,8 +1,8 @@
 // Démo super-résolution spatio-temporelle sur iPhone — version WebGPU (Safari l'exécute via Metal).
 //   caméra 1080p, lue directement par le GPU (sans copie) -> image dégradée 480x270 à 15 FPS
 //   vue 1 : dégradé, 15 FPS | vue 2 : SR x2 + temporel x2 (30 FPS) | vue 3 : SR x4 + temporel x4 (60 FPS)
-import { ESPCNGPU } from "./espcn_wgpu.js?v=13";
-import { DOWN_WGSL, MIX_WGSL, CAM_WGSL } from "./shaders_wgpu.js?v=13";
+import { ESPCNGPU } from "./espcn_wgpu.js?v=14";
+import { DOWN_WGSL, MIX_WGSL, CAM_WGSL } from "./shaders_wgpu.js?v=14";
 
 const LR_FPS = 15, DOWN = 4;
 const ZOOMS = [1, 2, 4];
@@ -98,7 +98,7 @@ function startPipeline() {
 function commitAll() {
   lrIdx = { prev: lrIdx.cur, cur: lrIdx.work, work: lrIdx.prev };
   if (OPT.sr) { if (OPT.x2net) nets[2].commit(); nets[4].commit(); }
-  pairStart = performance.now(); nLR++; counters.lr++;
+  pairStart = performance.now(); commitFrame = frameNo; nLR++; counters.lr++;
 }
 
 // --- Affichage ----------------------------------------------------------------------------------
@@ -165,7 +165,9 @@ function placeLabel(el, x, y, text, right = false) {
 }
 
 // --- Boucle principale ----------------------------------------------------------------------------
-let lastLR = -1e9, lastFrame = 0, dtFrame = 1000 / 60;
+// Cadence calée sur les images d'écran (et non sur l'horloge) : à 60 Hz, une image dégradée toutes les
+// 4 images d'écran, et la phase avance d'exactement 1/4 à chaque image -> ×4 = 60 images distinctes/s.
+let lastLR = -1e9, lastFrame = 0, dtFrame = 1000 / 60, frameNo = 0, lastLRFrame = -1e9, commitFrame = 0, cycleN = 4;
 function frame(now) {
   if (!running) return;
   requestAnimationFrame(frame);
@@ -175,13 +177,14 @@ function frame(now) {
   showLabels = now - lastLabels > 250;
   if (showLabels) lastLabels = now;
   ensureSize();
-  counters.disp++;
+  counters.disp++; frameNo++;
 
   const enc = device.createCommandEncoder();
   // 1) calcul : nouvelle image dégradée 15 fois par seconde, travail étalé sur plusieurs images d'écran
   const period = 1000 / LR_FPS;
-  if (!queue.length && now - lastLR >= period - dtFrame / 2) {
-    lastLR = now - lastLR < 2 * period ? lastLR + period : now;
+  const target = Math.max(SPREAD, Math.round(period / dtFrame));
+  if (!queue.length && frameNo - lastLRFrame >= target) {
+    lastLRFrame = frameNo; cycleN = target; lastLR = now;
     startPipeline();
   }
   let committed = false, t0 = 0;
@@ -196,7 +199,7 @@ function frame(now) {
 
   // 2) affichage
   if (nLR >= 2) {
-    const phase = Math.min(Math.max((performance.now() - pairStart) / period, 0), 0.999);
+    const phase = Math.min((frameNo - commitFrame) / cycleN, 0.999);
     const { views, dpr } = layout();
     curViews = { views, dpr };
     const crop = cropRect(), cmds = [];
@@ -244,7 +247,7 @@ function frame(now) {
   }
   if (showLabels) $("stats").textContent = `WebGPU · caméra ${vidW}×${vidH} sans copie · écran ${stats.disp.toFixed(0)} FPS`
     + ` (caméra réelle ${stats.camReal.toFixed(0)}) · GPU ${stats.gpuMs.toFixed(1)} ms/image`
-    + ` · image dégradée traitée en ${stats.pipeMs.toFixed(0)} ms · v13${SPREAD !== 3 ? " tpf=" + SPREAD : ""}${OPT.sr ? "" : " sr=0"}${OPT.x2net ? " x2=net" : ""}`;
+    + ` · image dégradée traitée en ${stats.pipeMs.toFixed(0)} ms · v14${SPREAD !== 3 ? " tpf=" + SPREAD : ""}${OPT.sr ? "" : " sr=0"}${OPT.x2net ? " x2=net" : ""}`;
 }
 
 // --- Interface ------------------------------------------------------------------------------------

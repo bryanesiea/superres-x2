@@ -65,7 +65,7 @@
   if (navigator.gpu && q.get("gl") !== "1") {
     try { gpu = !!(await navigator.gpu.requestAdapter()); } catch (e) { gpu = false; }
   }
-  await import(gpu ? "./app_wgpu.js?v=13" : "./app.js?v=13");
+  await import(gpu ? "./app_wgpu.js?v=14" : "./app.js?v=14");
 </script>
 </body>
 </html>
