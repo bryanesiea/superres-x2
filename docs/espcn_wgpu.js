@@ -1,61 +1,67 @@
-// ESPCN (super-résolution x2 / x4) en WebGPU : chaque couche = UN calcul ("compute shader"),
-// au lieu de 4 canaux par passe de dessin en WebGL. Safari exécute le WGSL via Metal.
-// Données : tampons f32 au format (canaux, H, W), ligne 0 = haut de l'image (comme PyTorch).
+// ESPCN (super-résolution x2 / x4) en WebGPU, version v12 "rapide sur iPhone".
+// Leçons de la v11 (1 s par image sur iPhone) : sur Safari/Metal il faut
+//  - des accumulateurs dans des variables nommées (pas de tableau indexé -> mémoire lente),
+//  - des poids en mémoire constante (uniform) sous forme de matrices 4x4 (4 entrées -> 4 sorties),
+//  - des activations en textures demi-précision, 4 canaux par texel (cache de texture, 2x moins d'octets),
+//  - des boucles sur le noyau déroulées à la génération du code.
+// Activations : texture 2D "array", couche n° g = canaux 4g..4g+3. Ligne 0 = haut de l'image.
 
-// --- Convolution : un fil de calcul = un pixel x OCT canaux de sortie ---------------------------
-function convWGSL(K, Cin, Cout, OCT, act) {
-  const R = (K - 1) >> 1;
+const SLICE = 16; // canaux de sortie par tâche = 4 accumulateurs vec4 par fil
+
+function convWGSL(K, IG, OG, act, firstLayer) {
+  const R = (K - 1) >> 1, KK = K * K;
+  const inDecl = firstLayer ? "texture_2d<f32>" : "texture_2d_array<f32>";
+  const load = (q) => (firstLayer ? `textureLoad(inp, ${q}, 0)` : `textureLoad(inp, ${q}, i32(ig), 0)`);
+  let taps = "";
+  for (let ky = 0; ky < K; ky++) for (let kx = 0; kx < K; kx++) {
+    const t = ky * K + kx, dx = kx - R, dy = ky - R;
+    const cond = [];
+    if (dx < 0) cond.push(`x >= ${-dx}`); if (dx > 0) cond.push(`x < W - ${dx}`);
+    if (dy < 0) cond.push(`y >= ${-dy}`); if (dy > 0) cond.push(`y < H - ${dy}`);
+    let body = `let v = ${load(`vec2i(x + ${dx}, y + ${dy})`)}; let b = wb + ${t * OG}u;`;
+    for (let o = 0; o < OG; o++) body += ` a${o} += w[b + ${o}u] * v;`;
+    taps += cond.length ? `    if (${cond.join(" && ")}) { ${body} }\n` : `    { ${body} }\n`;
+  }
+  const accInit = Array.from({ length: OG }, (_, o) => `var a${o} = p.bias[${o}];`).join(" ");
+  const f = act === "tanh" ? (e) => `tanh(clamp(${e}, vec4f(-15.0), vec4f(15.0)))` : (e) => e;
+  const stores = Array.from({ length: OG }, (_, o) => `textureStore(outp, gid.xy, i32(p.og0 + ${o}u), ${f(`a${o}`)});`).join("\n  ");
   return /* wgsl */ `
-struct P { W: u32, H: u32, ocBase: u32, pad: u32 };
-@group(0) @binding(0) var<storage, read> inp: array<f32>;
-@group(0) @binding(1) var<storage, read> wts: array<f32>;   // rangés [ic][ky][kx][oc]
-@group(0) @binding(2) var<storage, read> bias: array<f32>;
-@group(0) @binding(3) var<storage, read_write> outp: array<f32>;
-@group(0) @binding(4) var<uniform> p: P;
+struct P { W: u32, H: u32, og0: u32, pad: u32, bias: array<vec4f, ${OG}> };
+@group(0) @binding(0) var inp: ${inDecl};
+@group(0) @binding(1) var<uniform> w: array<mat4x4f, ${IG * KK * OG}>;
+@group(0) @binding(2) var outp: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(3) var<uniform> p: P;
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x >= p.W || gid.y >= p.H) { return; }
-  let oc0 = p.ocBase + gid.z * ${OCT}u;
-  let HW = p.W * p.H;
-  var acc: array<f32, ${OCT}>;
-  for (var o = 0u; o < ${OCT}u; o++) { acc[o] = bias[oc0 + o]; }
-  for (var ky = 0u; ky < ${K}u; ky++) {
-    let yy = i32(gid.y) + i32(ky) - ${R};
-    if (yy < 0 || yy >= i32(p.H)) { continue; }          // padding à zéro, comme PyTorch
-    for (var kx = 0u; kx < ${K}u; kx++) {
-      let xx = i32(gid.x) + i32(kx) - ${R};
-      if (xx < 0 || xx >= i32(p.W)) { continue; }
-      let pix = u32(yy) * p.W + u32(xx);
-      for (var ic = 0u; ic < ${Cin}u; ic++) {
-        let v = inp[ic * HW + pix];
-        let wb = ((ic * ${K}u + ky) * ${K}u + kx) * ${Cout}u + oc0;
-        for (var o = 0u; o < ${OCT}u; o++) { acc[o] += v * wts[wb + o]; }
-      }
-    }
-  }
-  let base = gid.y * p.W + gid.x;
-  for (var o = 0u; o < ${OCT}u; o++) {
-    outp[(oc0 + o) * HW + base] = ${act === "tanh" ? "tanh(clamp(acc[o], -15.0, 15.0))" : "acc[o]"};
-  }
+  let x = i32(gid.x); let y = i32(gid.y); let W = i32(p.W); let H = i32(p.H);
+  ${accInit}
+  for (var ig = 0u; ig < ${IG}u; ig++) {
+    let wb = ig * ${KK * OG}u;
+${taps}  }
+  ${stores}
 }`;
 }
 
-// --- PixelShuffle + branche résiduelle bilinéaire -> texture de sortie (W*r x H*r) ---------------
+// PixelShuffle + branche résiduelle bilinéaire -> texture de sortie (W*r x H*r)
 const SHUFFLE_WGSL = /* wgsl */ `
 struct P { W: u32, H: u32, r: u32, residual: u32 };
-@group(0) @binding(0) var<storage, read> c3: array<f32>;   // (3*r*r, H, W)
-@group(0) @binding(1) var<storage, read> lr: array<f32>;   // (3, H, W)
+@group(0) @binding(0) var c3: texture_2d_array<f32>;   // 3*r*r canaux, 4 par couche
+@group(0) @binding(1) var lr: texture_2d<f32>;
 @group(0) @binding(2) var outTex: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(3) var<uniform> p: P;
-fn lrAt(c: u32, x: u32, y: u32) -> f32 { return lr[(c * p.H + y) * p.W + x]; }
+fn lrAt(x: u32, y: u32) -> vec3f { return textureLoad(lr, vec2u(x, y), 0).rgb; }
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let X = gid.x; let Y = gid.y;
   if (X >= p.W * p.r || Y >= p.H * p.r) { return; }
   let x = X / p.r; let y = Y / p.r; let i = Y - y * p.r; let j = X - x * p.r;
-  let HW = p.W * p.H; let rr = p.r * p.r;
+  let rr = p.r * p.r;
   var v = vec3f(0.0);
-  for (var c = 0u; c < 3u; c++) { v[c] = c3[(c * rr + i * p.r + j) * HW + y * p.W + x]; }
+  for (var c = 0u; c < 3u; c++) {
+    let k = c * rr + i * p.r + j;
+    v[c] = textureLoad(c3, vec2u(x, y), k / 4u, 0)[k % 4u];
+  }
   if (p.residual == 1u) {
     // même convention que F.interpolate(mode="bilinear", align_corners=False)
     let sx = max((f32(X) + 0.5) / f32(p.r) - 0.5, 0.0);
@@ -63,11 +69,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let x0 = min(u32(floor(sx)), p.W - 1u); let x1 = min(x0 + 1u, p.W - 1u);
     let y0 = min(u32(floor(sy)), p.H - 1u); let y1 = min(y0 + 1u, p.H - 1u);
     let fx = sx - f32(x0); let fy = sy - f32(y0);
-    for (var c = 0u; c < 3u; c++) {
-      let a = mix(lrAt(c, x0, y0), lrAt(c, x1, y0), fx);
-      let b = mix(lrAt(c, x0, y1), lrAt(c, x1, y1), fx);
-      v[c] += mix(a, b, fy);
-    }
+    v += mix(mix(lrAt(x0, y0), lrAt(x1, y0), fx), mix(lrAt(x0, y1), lrAt(x1, y1), fx), fy);
   }
   textureStore(outTex, vec2u(X, Y), vec4f(clamp(v, vec3f(0.0), vec3f(1.0)), 1.0));
 }`;
@@ -82,67 +84,74 @@ function pipeline(device, code) {
   return pipelineCache.get(code);
 }
 
-function uniform(device, values) {
-  const buf = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-  device.queue.writeBuffer(buf, 0, new Uint32Array(values));
-  return buf;
-}
-
-function storage(device, data, extra = 0) {
-  const buf = device.createBuffer({ size: Math.max(16, data.byteLength), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | extra });
+function uniformBuf(device, data) {
+  const buf = device.createBuffer({ size: Math.max(16, data.byteLength), usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   device.queue.writeBuffer(buf, 0, data);
   return buf;
 }
 
-// Poids PyTorch (O, I, K, K) -> [I][K][K][O] : les canaux de sortie d'un même fil sont contigus en mémoire.
-function reorder(layer) {
-  const [O, I, K] = layer.shape, src = layer.w, dst = new Float32Array(O * I * K * K);
-  for (let o = 0; o < O; o++) for (let i = 0; i < I; i++) for (let ky = 0; ky < K; ky++) for (let kx = 0; kx < K; kx++)
-    dst[((i * K + ky) * K + kx) * O + o] = src[((o * I + i) * K + ky) * K + kx];
+// Poids PyTorch (O, I, K, K) d'une tranche de canaux de sortie [oc0, oc0+4*OG)
+// -> matrices 4x4 rangées [groupe d'entrée][ky][kx][groupe de sortie], colonne = canal d'entrée.
+function packWeights(layer, oc0, OG) {
+  const [O, I, K] = layer.shape, IG = Math.ceil(I / 4), src = layer.w;
+  const dst = new Float32Array(IG * K * K * OG * 16);
+  for (let ig = 0; ig < IG; ig++) for (let ky = 0; ky < K; ky++) for (let kx = 0; kx < K; kx++)
+    for (let og = 0; og < OG; og++) {
+      const m = (((ig * K + ky) * K + kx) * OG + og) * 16;
+      for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+        const o = oc0 + og * 4 + r, i = ig * 4 + c;
+        if (o < O && i < I) dst[m + c * 4 + r] = src[((o * I + i) * K + ky) * K + kx];
+      }
+    }
   return dst;
 }
 
+function params(W, H, og0, bias, oc0, OG) {
+  const ab = new ArrayBuffer(16 + OG * 16);
+  new Uint32Array(ab, 0, 4).set([W, H, og0, 0]);
+  const b = new Float32Array(ab, 16, OG * 4);
+  for (let k = 0; k < OG * 4 && oc0 + k < bias.length; k++) b[k] = bias[oc0 + k];
+  return ab;
+}
+
 export class ESPCNGPU {
-  // lrBufs : les tampons d'entrée possibles (anneau de 3), au format (3, H, W).
-  constructor(device, model, W, H, lrBufs) {
+  // lrTexs : les textures d'entrée possibles (anneau de 3), rgba8unorm de taille W x H.
+  constructor(device, model, W, H, lrTexs) {
     this.device = device; this.W = W; this.H = H; this.scale = model.scale;
     this.residual = model.residual ? 1 : 0;
     this.outW = W * this.scale; this.outH = H * this.scale;
-    const HW = W * H;
-    this.layers = model.layers.map((l) => {
-      const [O, I, K] = l.shape;
-      const OCT = O % 8 === 0 ? 8 : 4;                 // canaux de sortie par fil
-      const slice = Math.min(O, 16);                   // canaux par tâche (pour étaler le calcul)
-      return { O, I, K, OCT, slice, act: l.act,
-        pipe: pipeline(device, convWGSL(K, I, O, OCT, l.act)),
-        w: storage(device, reorder(l)), b: storage(device, new Float32Array(l.b)),
-        out: device.createBuffer({ size: O * HW * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC }) };
-    });
-    // groupes de liaison précalculés : couche 0 selon le tampon d'entrée, puis une tranche de canaux par tâche
-    this.layers.forEach((L, li) => {
-      L.groups = [];
-      const inputs = li === 0 ? lrBufs : [this.layers[li - 1].out];
-      for (const inp of inputs) {
-        const g = [];
-        for (let oc = 0; oc < L.O; oc += L.slice) {
-          g.push(device.createBindGroup({ layout: L.pipe.getBindGroupLayout(0), entries: [
-            { binding: 0, resource: { buffer: inp } }, { binding: 1, resource: { buffer: L.w } },
-            { binding: 2, resource: { buffer: L.b } }, { binding: 3, resource: { buffer: L.out } },
-            { binding: 4, resource: { buffer: uniform(device, [W, H, oc, 0]) } }] }));
-        }
-        L.groups.push(g);
+    this.layers = model.layers.map((l, li) => {
+      const [O, I, K] = l.shape, IG = Math.ceil(I / 4), groups = Math.ceil(O / 4);
+      const out = device.createTexture({ size: [W, H, groups], format: "rgba16float",
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING });
+      const slices = [];
+      for (let oc0 = 0; oc0 < O; oc0 += SLICE) {
+        const OG = Math.ceil(Math.min(SLICE, O - oc0) / 4);
+        slices.push({ OG, oc0, pipe: pipeline(device, convWGSL(K, IG, OG, l.act, li === 0)),
+          w: uniformBuf(device, packWeights(l, oc0, OG)),
+          p: uniformBuf(device, params(W, H, oc0 / 4, l.b, oc0, OG)) });
       }
+      return { O, I, K, out, slices,
+        outView: out.createView({ dimension: "2d-array" }) };
+    });
+    // groupes de liaison précalculés : couche 0 selon la texture d'entrée de l'anneau
+    this.layers.forEach((L, li) => {
+      const inputs = li === 0 ? lrTexs.map((t) => t.createView()) : [this.layers[li - 1].outView];
+      L.groups = inputs.map((inView) => L.slices.map((s) => device.createBindGroup({
+        layout: s.pipe.getBindGroupLayout(0), entries: [
+          { binding: 0, resource: inView }, { binding: 1, resource: { buffer: s.w } },
+          { binding: 2, resource: L.outView }, { binding: 3, resource: { buffer: s.p } }] })));
     });
     // 3 sorties en anneau : précédente / actuelle (affichées) / en cours de calcul
     this.outTexs = [0, 1, 2].map(() => device.createTexture({ size: [this.outW, this.outH], format: "rgba8unorm",
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC }));
     this.slot = { prev: 0, cur: 1, work: 2 };
     this.shufPipe = pipeline(device, SHUFFLE_WGSL);
-    const p = uniform(device, [W, H, this.scale, this.residual]);
-    const c3 = this.layers[this.layers.length - 1].out;
-    this.shufGroups = lrBufs.map((lb) => this.outTexs.map((t) => device.createBindGroup({
+    const p = uniformBuf(device, new Uint32Array([W, H, this.scale, this.residual]));
+    const c3 = this.layers[this.layers.length - 1].outView;
+    this.shufGroups = lrTexs.map((lt) => this.outTexs.map((t) => device.createBindGroup({
       layout: this.shufPipe.getBindGroupLayout(0), entries: [
-        { binding: 0, resource: { buffer: c3 } }, { binding: 1, resource: { buffer: lb } },
+        { binding: 0, resource: c3 }, { binding: 1, resource: lt.createView() },
         { binding: 2, resource: t.createView() }, { binding: 3, resource: { buffer: p } }] })));
   }
 
@@ -151,8 +160,8 @@ export class ESPCNGPU {
     const px = this.W * this.H, wx = Math.ceil(this.W / 8), wy = Math.ceil(this.H / 8), out = [];
     this.layers.forEach((L, li) => {
       const groups = L.groups[li === 0 ? lrIdx : 0];
-      groups.forEach((g) => out.push({ w: L.I * L.K * L.K * L.slice * px, run: (pass) => {
-        pass.setPipeline(L.pipe); pass.setBindGroup(0, g); pass.dispatchWorkgroups(wx, wy, L.slice / L.OCT);
+      L.slices.forEach((s, si) => out.push({ w: L.I * L.K * L.K * s.OG * 4 * px, run: (pass) => {
+        pass.setPipeline(s.pipe); pass.setBindGroup(0, groups[si]); pass.dispatchWorkgroups(wx, wy);
       } }));
     });
     const work = this.slot.work;

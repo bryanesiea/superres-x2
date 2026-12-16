@@ -1,8 +1,8 @@
 // Démo super-résolution spatio-temporelle sur iPhone — version WebGPU (Safari l'exécute via Metal).
 //   caméra 1080p, lue directement par le GPU (sans copie) -> image dégradée 480x270 à 15 FPS
 //   vue 1 : dégradé, 15 FPS | vue 2 : SR x2 + temporel x2 (30 FPS) | vue 3 : SR x4 + temporel x4 (60 FPS)
-import { ESPCNGPU } from "./espcn_wgpu.js?v=11";
-import { DOWN_WGSL, MIX_WGSL, CAM_WGSL } from "./shaders_wgpu.js?v=11";
+import { ESPCNGPU } from "./espcn_wgpu.js?v=12";
+import { DOWN_WGSL, MIX_WGSL, CAM_WGSL } from "./shaders_wgpu.js?v=12";
 
 const LR_FPS = 15, DOWN = 4;
 const ZOOMS = [1, 2, 4];
@@ -66,8 +66,8 @@ function ensureSize() {
   lrBufs = [0, 1, 2].map(() => device.createBuffer({ size: 3 * lrW * lrH * 4, usage: GPUBufferUsage.STORAGE }));
   lrTexs = [0, 1, 2].map(() => device.createTexture({ size: [lrW, lrH], format: "rgba8unorm",
     usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING }));
-  nets[2] = new ESPCNGPU(device, models[2], lrW, lrH, lrBufs);
-  nets[4] = new ESPCNGPU(device, models[4], lrW, lrH, lrBufs);
+  nets[2] = new ESPCNGPU(device, models[2], lrW, lrH, lrTexs);
+  nets[4] = new ESPCNGPU(device, models[4], lrW, lrH, lrTexs);
   const b = new ArrayBuffer(16); new Uint32Array(b, 0, 2).set([lrW, lrH]); new Float32Array(b, 8, 2).set([vidW, vidH]);
   device.queue.writeBuffer(P.downU, 0, b);
   lrIdx = { prev: 0, cur: 1, work: 2 }; queue = []; nLR = 0;
@@ -242,7 +242,7 @@ function frame(now) {
   }
   if (showLabels) $("stats").textContent = `WebGPU · caméra ${vidW}×${vidH} sans copie · écran ${stats.disp.toFixed(0)} FPS`
     + ` (caméra réelle ${stats.camReal.toFixed(0)}) · GPU ${stats.gpuMs.toFixed(1)} ms/image`
-    + ` · image dégradée traitée en ${stats.pipeMs.toFixed(0)} ms · v11${SPREAD !== 3 ? " tpf=" + SPREAD : ""}${OPT.sr ? "" : " sr=0"}`;
+    + ` · image dégradée traitée en ${stats.pipeMs.toFixed(0)} ms · v12${SPREAD !== 3 ? " tpf=" + SPREAD : ""}${OPT.sr ? "" : " sr=0"}`;
 }
 
 // --- Interface ------------------------------------------------------------------------------------
