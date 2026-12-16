@@ -1,8 +1,8 @@
 // Démo super-résolution spatio-temporelle sur iPhone — version WebGPU (Safari l'exécute via Metal).
 //   caméra 1080p, lue directement par le GPU (sans copie) -> image dégradée 480x270 à 15 FPS
 //   vue 1 : dégradé, 15 FPS | vue 2 : SR x2 + temporel x2 (30 FPS) | vue 3 : SR x4 + temporel x4 (60 FPS)
-import { ESPCNGPU } from "./espcn_wgpu.js?v=12";
-import { DOWN_WGSL, MIX_WGSL, CAM_WGSL } from "./shaders_wgpu.js?v=12";
+import { ESPCNGPU } from "./espcn_wgpu.js?v=13";
+import { DOWN_WGSL, MIX_WGSL, CAM_WGSL } from "./shaders_wgpu.js?v=13";
 
 const LR_FPS = 15, DOWN = 4;
 const ZOOMS = [1, 2, 4];
@@ -11,7 +11,7 @@ const METHODS = ["blend", "repeat"];
 const METHOD_NAMES = { blend: "Mélange", repeat: "Répétition" };
 const TFACTOR = { lr: 1, x2: 2, x4: 4 };
 const Q = new URLSearchParams(location.search);
-const OPT = { sr: Q.get("sr") !== "0", cap: Q.get("cap") === "720" ? 720 : 1080 };
+const OPT = { sr: Q.get("sr") !== "0", x2net: Q.get("x2") === "net", cap: Q.get("cap") === "720" ? 720 : 1080 };
 const SPREAD = Math.max(1, parseInt(Q.get("tpf") || "3", 10));  // images d'écran sur lesquelles étaler le calcul
 
 const $ = (id) => document.getElementById(id);
@@ -66,8 +66,9 @@ function ensureSize() {
   lrBufs = [0, 1, 2].map(() => device.createBuffer({ size: 3 * lrW * lrH * 4, usage: GPUBufferUsage.STORAGE }));
   lrTexs = [0, 1, 2].map(() => device.createTexture({ size: [lrW, lrH], format: "rgba8unorm",
     usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING }));
-  nets[2] = new ESPCNGPU(device, models[2], lrW, lrH, lrTexs);
-  nets[4] = new ESPCNGPU(device, models[4], lrW, lrH, lrTexs);
+  // Par défaut, la vue x2 = sortie x4 réduite de moitié (un seul réseau). ?x2=net : réseau x2 dédié.
+  nets[4] = new ESPCNGPU(device, models[4], lrW, lrH, lrTexs, { half: !OPT.x2net });
+  if (OPT.x2net) nets[2] = new ESPCNGPU(device, models[2], lrW, lrH, lrTexs);
   const b = new ArrayBuffer(16); new Uint32Array(b, 0, 2).set([lrW, lrH]); new Float32Array(b, 8, 2).set([vidW, vidH]);
   device.queue.writeBuffer(P.downU, 0, b);
   lrIdx = { prev: 0, cur: 1, work: 2 }; queue = []; nLR = 0;
@@ -85,7 +86,7 @@ function startPipeline() {
       { binding: 3, resource: lrTexs[w].createView() }, { binding: 4, resource: { buffer: P.downU } }] }));
     pass.dispatchWorkgroups(Math.ceil(lrW / 8), Math.ceil(lrH / 8));
   } }];
-  if (OPT.sr) tasks.push(...nets[2].tasks(w), ...nets[4].tasks(w));
+  if (OPT.sr) tasks.push(...(OPT.x2net ? nets[2].tasks(w) : []), ...nets[4].tasks(w));
   const total = tasks.reduce((a, t) => a + t.w, 0);
   queue = Array.from({ length: SPREAD }, () => []);
   let cum = 0;
@@ -96,7 +97,7 @@ function startPipeline() {
 
 function commitAll() {
   lrIdx = { prev: lrIdx.cur, cur: lrIdx.work, work: lrIdx.prev };
-  if (OPT.sr) { nets[2].commit(); nets[4].commit(); }
+  if (OPT.sr) { if (OPT.x2net) nets[2].commit(); nets[4].commit(); }
   pairStart = performance.now(); nLR++; counters.lr++;
 }
 
@@ -142,6 +143,7 @@ function drawCmd(kind, view, crop, phase) {
   if (lastShown[kind] !== key) { lastShown[kind] = key; counters.views[kind]++; }
   let A, B, size, nearest;
   if (kind === "lr") { A = B = lrTexs[lrIdx.prev]; size = [lrW, lrH]; nearest = true; }
+  else if (kind === "x2" && !OPT.x2net) { const n = nets[4]; A = n.halfPrevTex; B = n.halfTex; size = [n.halfW, n.halfH]; nearest = false; }
   else { const n = nets[kind === "x2" ? 2 : 4]; A = n.prevTex; B = n.outTex; size = [n.outW, n.outH]; nearest = false; }
   if (!OPT.sr && kind !== "lr") { A = B = lrTexs[lrIdx.prev]; size = [lrW, lrH]; nearest = true; }
   return { pipe: P.mix, group: device.createBindGroup({ layout: P.mix.getBindGroupLayout(0), entries: [
@@ -242,7 +244,7 @@ function frame(now) {
   }
   if (showLabels) $("stats").textContent = `WebGPU · caméra ${vidW}×${vidH} sans copie · écran ${stats.disp.toFixed(0)} FPS`
     + ` (caméra réelle ${stats.camReal.toFixed(0)}) · GPU ${stats.gpuMs.toFixed(1)} ms/image`
-    + ` · image dégradée traitée en ${stats.pipeMs.toFixed(0)} ms · v12${SPREAD !== 3 ? " tpf=" + SPREAD : ""}${OPT.sr ? "" : " sr=0"}`;
+    + ` · image dégradée traitée en ${stats.pipeMs.toFixed(0)} ms · v13${SPREAD !== 3 ? " tpf=" + SPREAD : ""}${OPT.sr ? "" : " sr=0"}${OPT.x2net ? " x2=net" : ""}`;
 }
 
 // --- Interface ------------------------------------------------------------------------------------

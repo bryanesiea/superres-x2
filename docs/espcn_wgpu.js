@@ -74,6 +74,20 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   textureStore(outTex, vec2u(X, Y), vec4f(clamp(v, vec3f(0.0), vec3f(1.0)), 1.0));
 }`;
 
+// Réduction 2x2 (moyenne) de la sortie : donne l'image x2 à partir du x4, sans second réseau.
+const HALF_WGSL = /* wgsl */ `
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var dst: texture_storage_2d<rgba8unorm, write>;
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let d = textureDimensions(dst);
+  if (gid.x >= d.x || gid.y >= d.y) { return; }
+  let s = gid.xy * 2u;
+  let v = textureLoad(src, s, 0) + textureLoad(src, s + vec2u(1u, 0u), 0)
+        + textureLoad(src, s + vec2u(0u, 1u), 0) + textureLoad(src, s + vec2u(1u, 1u), 0);
+  textureStore(dst, gid.xy, vec4f(v.rgb * 0.25, 1.0));
+}`;
+
 const pipelineCache = new Map();
 function pipeline(device, code) {
   if (!pipelineCache.has(code)) {
@@ -116,7 +130,8 @@ function params(W, H, og0, bias, oc0, OG) {
 
 export class ESPCNGPU {
   // lrTexs : les textures d'entrée possibles (anneau de 3), rgba8unorm de taille W x H.
-  constructor(device, model, W, H, lrTexs) {
+  // opts.half : produit aussi une version réduite de moitié (x4 -> x2) à chaque image.
+  constructor(device, model, W, H, lrTexs, opts = {}) {
     this.device = device; this.W = W; this.H = H; this.scale = model.scale;
     this.residual = model.residual ? 1 : 0;
     this.outW = W * this.scale; this.outH = H * this.scale;
@@ -153,6 +168,14 @@ export class ESPCNGPU {
       layout: this.shufPipe.getBindGroupLayout(0), entries: [
         { binding: 0, resource: c3 }, { binding: 1, resource: lt.createView() },
         { binding: 2, resource: t.createView() }, { binding: 3, resource: { buffer: p } }] })));
+    if (opts.half) {
+      this.halfW = this.outW / 2; this.halfH = this.outH / 2;
+      this.halfTexs = [0, 1, 2].map(() => device.createTexture({ size: [this.halfW, this.halfH], format: "rgba8unorm",
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC }));
+      this.halfPipe = pipeline(device, HALF_WGSL);
+      this.halfGroups = [0, 1, 2].map((k) => device.createBindGroup({ layout: this.halfPipe.getBindGroupLayout(0), entries: [
+        { binding: 0, resource: this.outTexs[k].createView() }, { binding: 1, resource: this.halfTexs[k].createView() }] }));
+    }
   }
 
   // Tâches GPU (avec leur coût estimé) pour l'image dégradée n° lrIdx de l'anneau.
@@ -169,6 +192,10 @@ export class ESPCNGPU {
       pass.setPipeline(this.shufPipe); pass.setBindGroup(0, this.shufGroups[lrIdx][work]);
       pass.dispatchWorkgroups(Math.ceil(this.outW / 8), Math.ceil(this.outH / 8));
     } });
+    if (this.halfTexs) out.push({ w: 4 * this.halfW * this.halfH, run: (pass) => {
+      pass.setPipeline(this.halfPipe); pass.setBindGroup(0, this.halfGroups[work]);
+      pass.dispatchWorkgroups(Math.ceil(this.halfW / 8), Math.ceil(this.halfH / 8));
+    } });
     return out;
   }
 
@@ -179,4 +206,6 @@ export class ESPCNGPU {
 
   get outTex() { return this.outTexs[this.slot.cur]; }
   get prevTex() { return this.outTexs[this.slot.prev]; }
+  get halfTex() { return this.halfTexs[this.slot.cur]; }
+  get halfPrevTex() { return this.halfTexs[this.slot.prev]; }
 }
